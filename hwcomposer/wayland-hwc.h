@@ -45,6 +45,7 @@
 #include <chrono>
 #include <map>
 #include <tuple>
+#include <deque>
 #include <list>
 #include <set>
 #include <pthread.h>
@@ -308,6 +309,9 @@ struct wl_conn {
      * destroyed only after its dispatch thread is joined and everything that
      * names it is gone, so a buffer seeing this false is a lifetime bug. */
     bool proxies_valid = true;
+    /* Set by the first wl_buffer.release on a task-stream buffer. Mir 1.x
+     * never sends one, so until then the HAL synthesizes them. */
+    bool sends_buffer_release = false;
 };
 
 struct window {
@@ -638,10 +642,12 @@ struct task_stream_slot {
      * reallocated same-size buffer from the old one. */
     ino_t ino = 0;
     bool busy = false;
+    /* Attaches the compositor has not released yet (real releases only). */
+    int unreleased = 0;
 };
 /* Scenes (postTaskScene): a task shown as a stack of subsurfaces holding the
  * producers' own buffers. Each Android layer has a sw_sync timeline with one
- * point per attached buffer. Mir never sends wl_buffer.release, so a point
+ * point per attached buffer. Mir 1.x never sends wl_buffer.release, so a point
  * signals a grace period after a later commit replaced its buffer. */
 struct scene_timeline {
     int fd = -1;
@@ -665,10 +671,11 @@ struct scene_track {
 struct task_stream {
     std::map<uint32_t, task_stream_slot> slots;
     std::vector<uint32_t> released;
-    /* Slot currently attached to the window; Mir (on this stack) never sends
-     * wl_buffer.release, so the release of the previous slot is synthesized
-     * when a new one is attached. */
+    /* Slot currently attached to the window. Without real wl_buffer.release
+     * (Mir 1.x), attaching a new slot releases the previous one. */
     uint32_t attached_slot = UINT32_MAX;
+    /* Superseded slots still held by the compositor, oldest first. */
+    std::deque<uint32_t> held;
 
     /* Scenes, guarded by windowsMutex. A generation bump makes queued scene
      * work for this task stale. */

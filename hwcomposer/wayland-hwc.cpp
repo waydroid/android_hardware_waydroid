@@ -1663,8 +1663,22 @@ task_stream_buffer_release(void *data, struct wl_buffer *wl_buf)
             continue;
         for (auto &[slot, sb] : stream.slots) {
             if (sb.buf && sb.buf->wl_buffer == wl_buf && sb.buf->conn == conn) {
-                sb.busy = false;
-                stream.released.push_back(slot);
+                if (!conn->sends_buffer_release) {
+                    /* Slots attached until now were already released by
+                     * synthesis; this release belongs to one of those. */
+                    ALOGI("task %u: compositor sends wl_buffer.release, no longer synthesizing it",
+                          taskId);
+                    conn->sends_buffer_release = true;
+                    return;
+                }
+                /* Zero: an attach from before real releases were noticed. */
+                if (sb.unreleased == 0 || --sb.unreleased > 0)
+                    return;
+                if (slot != stream.attached_slot && sb.busy) {
+                    sb.busy = false;
+                    stream.released.push_back(slot);
+                    std::erase(stream.held, slot);
+                }
                 return;
             }
         }
@@ -1805,6 +1819,8 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
          * committed; a stale busy flag must not survive the old buffer. */
         sb.buf = nullptr;
         sb.busy = false;
+        sb.unreleased = 0;
+        std::erase(stream.held, slot);
     }
     if (sb.busy)
         return -EBUSY;
@@ -1855,17 +1871,40 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
     }
 
     sb.busy = true;
-    /* This commit supersedes the previously attached slot. Mir never sends
-     * wl_buffer.release here, so synthesize it (reported on the next post;
-     * with 3 slots the caller always has a free one). */
+    if (conn->sends_buffer_release)
+        sb.unreleased++;
+    /* This commit supersedes the previously attached slot. Mir 2 releases it
+     * once it has stopped drawing it, up to a few frames later; releasing it
+     * at once let SF render into a buffer still on screen. Mir 1.x sends no
+     * release at all, so there it is synthesized. */
     if (stream.attached_slot != UINT32_MAX && stream.attached_slot != slot) {
-        auto &prev = stream.slots[stream.attached_slot];
-        if (prev.busy) {
+        const uint32_t prev_slot = stream.attached_slot;
+        auto &prev = stream.slots[prev_slot];
+        if (prev.busy && (!conn->sends_buffer_release || prev.unreleased == 0)) {
             prev.busy = false;
-            stream.released.push_back(stream.attached_slot);
+            stream.released.push_back(prev_slot);
+        } else if (prev.busy) {
+            stream.held.push_back(prev_slot);
         }
     }
     stream.attached_slot = slot;
+
+    /* SF hears of releases only in the reply to its next post, and posts only
+     * from a free slot: with none free it would stall. Free the slot that has
+     * been off screen longest. 3 is SF's kSlotsPerTask. */
+    constexpr size_t kSfSlots = 3;
+    const bool any_free = stream.slots.size() < kSfSlots ||
+            std::any_of(stream.slots.begin(), stream.slots.end(),
+                        [](const auto &s) { return !s.second.busy; });
+    if (!any_free && !stream.held.empty()) {
+        const uint32_t oldest = stream.held.front();
+        stream.held.pop_front();
+        stream.slots[oldest].busy = false;
+        stream.released.push_back(oldest);
+    }
+    /* In this reply: a stalled SF would never ask again. */
+    releasedSlots->insert(releasedSlots->end(), stream.released.begin(), stream.released.end());
+    stream.released.clear();
     return 0;
 }
 
