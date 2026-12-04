@@ -1099,6 +1099,15 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
      * so the display is already sized by the time any task can post. */
     bool calibrating = conn->is_ctl && (!display->height || !display->width);
 
+    wp_fractional_scale_v1* fs = nullptr;
+    if (calibrating && conn->fractional_scale_manager) {
+        // Mir can send the initial scale when the maximized surface enters
+        // an output, before the first configure roundtrip completes.
+        fs = wp_fractional_scale_manager_v1_get_fractional_scale(
+                conn->fractional_scale_manager, window->surface);
+        wp_fractional_scale_v1_add_listener(fs, &fractional_scale_listener, conn);
+    }
+
     if (conn->wm_base) {
         window->xdg_surface =
                 xdg_wm_base_get_xdg_surface(conn->wm_base, window->surface);
@@ -1151,14 +1160,6 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
     }
 
     if (calibrating) {
-        wp_fractional_scale_v1* fs = nullptr;
-        if (conn->fractional_scale_manager) {
-            // We only support one global scale
-            fs = wp_fractional_scale_manager_v1_get_fractional_scale(
-                    conn->fractional_scale_manager, window->surface);
-            wp_fractional_scale_v1_add_listener(fs, &fractional_scale_listener, conn);
-        }
-
         // Some compositors fail to give us a window size or scale without a buffer attached
         // See: https://github.com/swaywm/sway/issues/2176
         // Some other compositors may refine the window size after a buffer is attached (Hyprland)
