@@ -2371,6 +2371,27 @@ touch_position(struct wl_conn *conn, struct wl_surface *surface, wl_fixed_t x_w,
     *y = static_cast<float>(wl_fixed_to_double(y_w) * conn->dpy->scale + off.y);
 }
 
+/* A wl_touch timestamp (ms, CLOCK_MONOTONIC truncated to 32 bits) as
+ * CLOCK_MONOTONIC ns. Touch can arrive in bursts, and stamping it on arrival
+ * makes Android's resampling and fling velocity jump. */
+static int64_t
+wl_touch_time_ns(uint32_t time_ms)
+{
+    const int64_t now = systemTime(SYSTEM_TIME_MONOTONIC);
+    const uint32_t age_ms = static_cast<uint32_t>(now / 1000000) - time_ms;
+    if (age_ms > 1000)
+        return now; /* not on our clock */
+    return now - static_cast<int64_t>(age_ms) * 1000000;
+}
+
+static void
+wl_touch_timespec(uint32_t time_ms, struct timespec *rt)
+{
+    const int64_t ns = wl_touch_time_ns(time_ms);
+    rt->tv_sec = ns / 1000000000;
+    rt->tv_nsec = ns % 1000000000;
+}
+
 /* Send the gesture's pointers to its task; false when nothing took it. */
 static bool
 send_task_touch(struct wl_conn *conn, int32_t action)
@@ -2381,7 +2402,7 @@ send_task_touch(struct wl_conn *conn, int32_t action)
     for (size_t i = 0; i < t.points.size(); i++)
         points[i] = t.points[i].second;
     auto ret = conn->dpy->task_input->injectTaskTouch(t.task, action, t.down_time,
-                                                     systemTime(SYSTEM_TIME_MONOTONIC), points);
+                                                     t.event_time, points);
     return ret.isOk() && ret;
 }
 
@@ -2398,7 +2419,7 @@ flush_task_touch_motion(struct wl_conn *conn)
  * has in front. Returns false to use the shared touchscreen instead. */
 static bool
 task_touch_down(struct wl_conn *conn, struct wl_surface *surface, int32_t id,
-                wl_fixed_t x_w, wl_fixed_t y_w)
+                uint32_t time, wl_fixed_t x_w, wl_fixed_t y_w)
 {
     struct display *display = conn->dpy;
     auto &t = conn->task_touch;
@@ -2425,7 +2446,7 @@ task_touch_down(struct wl_conn *conn, struct wl_surface *surface, int32_t id,
             return false;
         }
         t.task = task;
-        t.down_time = systemTime(SYSTEM_TIME_MONOTONIC);
+        t.down_time = t.event_time = wl_touch_time_ns(time);
         t.moved = false;
         t.points = {{id, {.id = 0, .x = x, .y = y, .pressure = 1.0f}}};
         if (!send_task_touch(conn, kActionDown)) {
@@ -2439,6 +2460,7 @@ task_touch_down(struct wl_conn *conn, struct wl_surface *surface, int32_t id,
     }
 
     flush_task_touch_motion(conn);
+    t.event_time = std::max(t.event_time, wl_touch_time_ns(time));
     int32_t pointer = 0;
     for (bool taken = true; taken; pointer += taken) {
         taken = false;
@@ -2453,7 +2475,7 @@ task_touch_down(struct wl_conn *conn, struct wl_surface *surface, int32_t id,
 
 static void
 touch_handle_down(void *data, struct wl_touch *,
-          uint32_t, uint32_t, struct wl_surface *surface,
+          uint32_t, uint32_t time, struct wl_surface *surface,
           int32_t id, wl_fixed_t x_w, wl_fixed_t y_w)
 {
     if (!surface) {
@@ -2477,15 +2499,13 @@ touch_handle_down(void *data, struct wl_touch *,
     reassert_task_focus(conn, surface, "touch");
 
     conn->touch_surfaces[id] = surface;
-    if (task_touch_down(conn, surface, id, x_w, y_w))
+    if (task_touch_down(conn, surface, id, time, x_w, y_w))
         return;
 
     int touch_id = create_touch_id(conn, id);
 
-    if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
-       ALOGE("%s:%d error in touch clock_gettime: %s",
-            __FILE__, __LINE__, strerror(errno));
-    }
+    /* The compositor's time, not ours: touch can arrive in bursts. */
+    wl_touch_timespec(time, &rt);
     x = wl_fixed_to_int(x_w);
     y = wl_fixed_to_int(y_w);
     if (display->scale != 1) {
@@ -2510,7 +2530,7 @@ touch_handle_down(void *data, struct wl_touch *,
 
 static void
 touch_handle_up(void *data, struct wl_touch *,
-        uint32_t, uint32_t, int32_t id)
+        uint32_t, uint32_t time, int32_t id)
 {
     struct wl_conn *conn = (struct wl_conn *)data;
     struct display *display = conn->dpy;
@@ -2521,6 +2541,7 @@ touch_handle_up(void *data, struct wl_touch *,
     auto &t = conn->task_touch;
     if (t.state == wl_conn::task_touch::TASK) {
         flush_task_touch_motion(conn);
+        t.event_time = std::max(t.event_time, wl_touch_time_ns(time));
         for (size_t i = 0; i < t.points.size(); i++) {
             if (t.points[i].first != id)
                 continue;
@@ -2543,10 +2564,7 @@ touch_handle_up(void *data, struct wl_touch *,
         if (ensure_pipe(display, INPUT_TOUCH))
             return;
 
-        if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
-            ALOGE("%s:%d error in touch clock_gettime: %s",
-                  __FILE__, __LINE__, strerror(errno));
-        }
+        wl_touch_timespec(time, &rt);
         conn->touch_surfaces[id] = NULL;
 
         ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
@@ -2561,7 +2579,7 @@ touch_handle_up(void *data, struct wl_touch *,
 
 static void
 touch_handle_motion(void *data, struct wl_touch *,
-            uint32_t, int32_t id, wl_fixed_t x_w, wl_fixed_t y_w)
+            uint32_t time, int32_t id, wl_fixed_t x_w, wl_fixed_t y_w)
 {
     struct wl_conn *conn = (struct wl_conn *)data;
     struct display *display = conn->dpy;
@@ -2578,6 +2596,7 @@ touch_handle_motion(void *data, struct wl_touch *,
             auto ts = conn->touch_surfaces.find(id);
             touch_position(conn, ts == conn->touch_surfaces.end() ? nullptr : ts->second,
                            x_w, y_w, &p.second.x, &p.second.y);
+            t.event_time = std::max(t.event_time, wl_touch_time_ns(time));
             t.moved = true;
         }
         return;
@@ -2589,10 +2608,7 @@ touch_handle_motion(void *data, struct wl_touch *,
         if (ensure_pipe(display, INPUT_TOUCH))
             return;
 
-        if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
-            ALOGE("%s:%d error in touch clock_gettime: %s",
-                  __FILE__, __LINE__, strerror(errno));
-        }
+        wl_touch_timespec(time, &rt);
         x = wl_fixed_to_int(x_w);
         y = wl_fixed_to_int(y_w);
         if (display->scale != 1) {

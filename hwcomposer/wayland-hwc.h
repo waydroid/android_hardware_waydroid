@@ -254,6 +254,8 @@ struct wl_conn {
         enum { IDLE, TASK, PIPE } state = IDLE;
         uint32_t task = 0;
         int64_t down_time = 0;
+        /* Of the latest event, from the compositor's timestamp. */
+        int64_t event_time = 0;
         bool moved = false;
         int pipe_points = 0;
         /* wl_touch id -> Android pointer, in Android pointer order */
