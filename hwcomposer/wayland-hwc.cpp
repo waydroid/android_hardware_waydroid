@@ -2506,15 +2506,12 @@ touch_handle_down(void *data, struct wl_touch *,
 
     /* The compositor's time, not ours: touch can arrive in bursts. */
     wl_touch_timespec(time, &rt);
-    x = wl_fixed_to_int(x_w);
-    y = wl_fixed_to_int(y_w);
-    if (display->scale != 1) {
-        x = int(x * display->scale);
-        y = int(y * display->scale);
+    {
+        float fx, fy;
+        touch_position(conn, surface, x_w, y_w, &fx, &fy);
+        x = static_cast<int>(lroundf(fx));
+        y = static_cast<int>(lroundf(fy));
     }
-    const struct layerFrame off = layer_offset(conn, surface);
-    x += off.x;
-    y += off.y;
 
     ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
     ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
@@ -2609,17 +2606,12 @@ touch_handle_motion(void *data, struct wl_touch *,
             return;
 
         wl_touch_timespec(time, &rt);
-        x = wl_fixed_to_int(x_w);
-        y = wl_fixed_to_int(y_w);
-        if (display->scale != 1) {
-            x = int(x * display->scale);
-            y = int(y * display->scale);
-        }
         auto ts = conn->touch_surfaces.find(id);
-        const struct layerFrame off =
-            layer_offset(conn, ts == conn->touch_surfaces.end() ? nullptr : ts->second);
-        x += off.x;
-        y += off.y;
+        float fx, fy;
+        touch_position(conn, ts == conn->touch_surfaces.end() ? nullptr : ts->second,
+                       x_w, y_w, &fx, &fy);
+        x = static_cast<int>(lroundf(fx));
+        y = static_cast<int>(lroundf(fy));
 
         ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
         ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
