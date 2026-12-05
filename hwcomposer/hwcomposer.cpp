@@ -880,6 +880,13 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
     mode->post_processing(pdev, contents);
 
     for (auto& [key, window] : pdev->display->windows) {
+        /* A task card's frames commit themselves (post_task_buffer/scene). It
+         * needs this commit only for layers drawn here -- the keyboard or a
+         * system dialog -- and once more to drop their input region. */
+        const bool drew = window->lastLayer > 0;
+        if (!window->conn->is_ctl && !drew && !window->drew_last_present)
+            continue;
+        window->drew_last_present = drew;
         if (window->input_region) {
             wl_surface_set_input_region(window->surface, window->input_region);
         }

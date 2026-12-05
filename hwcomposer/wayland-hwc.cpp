@@ -256,6 +256,10 @@ xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
     auto window = static_cast<struct window *>(data);
 
     xdg_surface_ack_configure(surface, serial);
+    /* The present loop no longer commits a task card every frame, and a new
+     * window geometry only applies with a commit of this surface. */
+    if (window->configured && !window->conn->is_ctl)
+        wl_surface_commit(window->surface);
 
     window->configured = true;
 
@@ -521,6 +525,24 @@ reassert_task_focus(struct wl_conn *conn, struct wl_surface *surface, const char
     display->task->setFocusedTask(task_id);
 }
 
+/* Per-app mode gives each card a task display area in Android (WayDroidService).
+ * The host's activation is the only visibility signal it gives us, so a card the
+ * host deactivates is hidden there and its apps stop; activation shows it again.
+ * Older guests have no areas, and the call then changes nothing. */
+static void
+set_card_hidden(struct display *display, struct window *window, bool hidden)
+{
+    if (display->task_input == nullptr || window->taskID == "none" || window->taskID == "0")
+        return;
+    uint32_t card = std::stoul(window->taskID);
+    auto ret = display->task_input->setTaskHidden(card, hidden);
+    if (!ret.isOk())
+        ALOGW("setTaskHidden(%u, %d): %s", card, hidden, ret.description().c_str());
+    else
+        ALOGI("Card %s#%u %s", window->appID.c_str(), card,
+              !static_cast<bool>(ret) ? "has no area" : hidden ? "hidden" : "shown");
+}
+
 /* Whether this window's size may be taken as the Android display's size.
  * A card is not interchangeable with the display: in multi-window mode every
  * card lives on the ctl connection, so guarding on the connection alone let
@@ -630,6 +652,8 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
         && window->taskID != "none" && window->taskID != "0") {
         ALOGI("ACTIVATED edge for %s#%s -> setFocusedTask",
               window->appID.c_str(), window->taskID.c_str());
+        // Show first: focusing a task Android has hidden leaves it stopped.
+        set_card_hidden(display, window, false);
         display->task->setFocusedTask(display->card_focus_target(window->taskID));
         /* The card is showing a frozen frame and setFocusedTask is a no-op
          * for a task that is already top and resumed, so nothing here is
@@ -652,6 +676,9 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
      * B's ACTIVATED can arrive right after A's deactivation, and enter/leave
      * flapping is known. */
     bool activation_edge = is_activated != window->activated;
+
+    if (!is_activated && window->activated && display->task != nullptr)
+        set_card_hidden(display, window, true);
 
     window->activated = is_activated;
 
@@ -1839,15 +1866,15 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
     if (fenceFd >= 0)
         sync_wait(fenceFd, 3000);
 
-    /* A deactivated card (spread open, another card focused) or an unfocused
-     * task (guest-side switch) is showing exit/minimize animation frames:
-     * freezing one into the card is what produced zoomed/half-drawn cards.
-     * Keep the last activated-state frame on screen, but stash this one — the
-     * ACTIVATED edge attaches the freshest withheld frame, so reactivation
-     * snaps to current content. Only once the card has content: a fresh
-     * launch posts before the activation/focus signals land. */
-    if (stream.attached_slot != UINT32_MAX &&
-        (!w->activated || !display->card_focused(tid))) {
+    /* A deactivated card (spread open, another card focused) is being hidden
+     * in Android, and its last frames are exit animation: freezing one into
+     * the card is what produced zoomed/half-drawn cards. Keep the last
+     * activated-state frame on screen, but stash this one -- the ACTIVATED
+     * edge attaches the freshest withheld frame, so reactivation snaps to
+     * current content. Android focus does not matter: each card has its own
+     * task display area, so an unfocused card is still live. Only once the
+     * card has content: a fresh launch posts before activation lands. */
+    if (stream.attached_slot != UINT32_MAX && !w->activated) {
         w->pending_stream_buffer = sb.buf;
         stream.released.push_back(slot);
         return 0;
@@ -1927,16 +1954,15 @@ int update_task_list(struct waydroid_hwc_composer_device_1 *pdev,
             is_blacklisted(pdev, task->second.appID, task->second.component))
             continue;
         /* Same condition post_task_buffer stashes on: a card that already
-         * has content and is deactivated or unfocused keeps its last frame,
-         * so its posts would be withheld anyway. */
+         * has content and is deactivated keeps its last frame, so its posts
+         * would be withheld anyway. */
         auto stream = display->task_streams.find(taskId);
         const bool has_content = stream != display->task_streams.end() &&
                                  (stream->second.attached_slot != UINT32_MAX ||
                                   stream->second.scene_active);
         if (has_content) {
             auto it = display->windows.find(tid);
-            if (it != display->windows.end() &&
-                (!it->second->activated || !display->card_focused(tid)))
+            if (it != display->windows.end() && !it->second->activated)
                 continue;
         } else if (display->task_events_seen && !display->card_focused(tid)) {
             /* Nothing to show and not the task in front: SurfaceFlinger has

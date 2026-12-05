@@ -417,6 +417,8 @@ struct window {
 
     // Reset every hwc_set cycle
     struct wl_region* input_region;
+    /* The present loop committed layers into this window last frame. */
+    bool drew_last_present = false;
     int lastLayer;
     std::shared_ptr<buffer> last_layer_buffer;
 
