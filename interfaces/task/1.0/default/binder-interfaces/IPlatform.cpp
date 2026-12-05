@@ -15,6 +15,14 @@ IMPLEMENT_META_INTERFACE(Platform, "lineageos.waydroid.IPlatform")
   return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
 }
 
+::android::binder::Status IPlatformDefault::setTaskHidden(int32_t, bool, bool*) {
+  return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
+}
+
+::android::binder::Status IPlatformDefault::setTaskSize(int32_t, int32_t, int32_t, bool*) {
+  return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
+}
+
 }  // namespace waydroid
 
 }  // namespace lineageos
@@ -60,6 +68,32 @@ BpPlatform::BpPlatform(const ::android::sp<::android::IBinder>& _aidl_impl)
   }
   _aidl_error:
   _aidl_status.setFromStatusT(_aidl_ret_status);
+  return _aidl_status;
+}
+
+// lineageos.waydroid.IPlatform declares methods append-only; this is the 16th.
+::android::binder::Status BpPlatform::setTaskHidden(int32_t taskId, bool hidden, bool* _aidl_return) {
+  ::android::Parcel _aidl_data;
+  ::android::Parcel _aidl_reply;
+  ::android::binder::Status _aidl_status;
+  ::android::status_t _aidl_ret_status = _aidl_data.writeInterfaceToken(getInterfaceDescriptor());
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_data.writeInt32(taskId);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_data.writeBool(hidden);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = remote()->transact(::android::IBinder::FIRST_CALL_TRANSACTION + 15 /* setTaskHidden */, _aidl_data, &_aidl_reply);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_status.readFromParcel(_aidl_reply);
+  if (_aidl_ret_status != ::android::OK) {
+    _aidl_status.setFromStatusT(_aidl_ret_status);
+    return _aidl_status;
+  }
+  if (_aidl_status.isOk()) {
+    _aidl_ret_status = _aidl_reply.readBool(_aidl_return);
+    if (_aidl_ret_status != ::android::OK)
+      _aidl_status.setFromStatusT(_aidl_ret_status);
+  }
   return _aidl_status;
 }
 
@@ -112,6 +146,34 @@ namespace waydroid {
     _aidl_ret_status = ::android::binder::Status::fromExceptionCode(::android::binder::Status::EX_NULL_POINTER).writeToParcel(_aidl_reply);
   }
   return _aidl_ret_status;
+}
+
+// The 17th.
+::android::binder::Status BpPlatform::setTaskSize(int32_t taskId, int32_t width, int32_t height, bool* _aidl_return) {
+  ::android::Parcel _aidl_data;
+  ::android::Parcel _aidl_reply;
+  ::android::binder::Status _aidl_status;
+  ::android::status_t _aidl_ret_status = _aidl_data.writeInterfaceToken(getInterfaceDescriptor());
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_data.writeInt32(taskId);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_data.writeInt32(width);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_data.writeInt32(height);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = remote()->transact(::android::IBinder::FIRST_CALL_TRANSACTION + 16 /* setTaskSize */, _aidl_data, &_aidl_reply);
+  if (_aidl_ret_status == ::android::OK)
+    _aidl_ret_status = _aidl_status.readFromParcel(_aidl_reply);
+  if (_aidl_ret_status != ::android::OK) {
+    _aidl_status.setFromStatusT(_aidl_ret_status);
+    return _aidl_status;
+  }
+  if (_aidl_status.isOk()) {
+    _aidl_ret_status = _aidl_reply.readBool(_aidl_return);
+    if (_aidl_ret_status != ::android::OK)
+      _aidl_status.setFromStatusT(_aidl_ret_status);
+  }
+  return _aidl_status;
 }
 
 }  // namespace waydroid

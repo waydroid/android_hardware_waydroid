@@ -41,4 +41,18 @@ interface IWaydroidTask extends @1.0::IWaydroidTask {
      * Android's focus. Takes effect for keys written after it returns.
      */
     setKeyTarget(uint32_t taskID);
+
+    /**
+     * Hide or show the host window holding this task. A hidden window's
+     * apps stop, as if covered. Returns false when the task has no host
+     * window area, e.g. outside per-app mode.
+     */
+    setTaskHidden(uint32_t taskID, bool hidden) generates (bool applied);
+
+    /**
+     * Lay out the apps of the host window holding this task at width x
+     * height, the window's size. 0 x 0 fills the display. Returns false
+     * when the task has no host window area.
+     */
+    setTaskSize(uint32_t taskID, int32_t width, int32_t height) generates (bool applied);
 };

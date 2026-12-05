@@ -80,8 +80,8 @@ sp<IBinder> WaydroidTask::getService(sp<IBinder>& cache, const char* name) {
     return cache;
 }
 
-/* Private transactions, see SurfaceFlinger::onTransact and
- * InputManager::onTransact in frameworks/native. */
+/* Private transactions, see ActivityTaskManagerService.onTransact in
+ * frameworks/base and InputManager::onTransact in frameworks/native. */
 static constexpr uint32_t kInjectTaskTouch = 0x57440001;
 static constexpr uint32_t kGetTaskInputToken = 0x57440002;
 static constexpr uint32_t kSetKeyTarget = 0x57440003;
@@ -90,11 +90,11 @@ static constexpr int32_t kActionDown = 0;    /* AMOTION_EVENT_ACTION_DOWN */
 
 sp<IBinder> WaydroidTask::taskInputToken(uint32_t taskID) {
     sp<IBinder> token;
-    sp<IBinder> sf = getService(mSurfaceFlinger, "SurfaceFlinger");
+    sp<IBinder> atm = getService(mActivityTaskBinder, "activity_task");
     android::Parcel data, reply;
-    data.writeInterfaceToken(android::String16("android.ui.ISurfaceComposer"));
+    data.writeInterfaceToken(android::String16("android.app.IActivityTaskManager"));
     data.writeInt32(static_cast<int32_t>(taskID));
-    if (sf != nullptr && sf->transact(kGetTaskInputToken, data, &reply) == android::OK)
+    if (atm != nullptr && atm->transact(kGetTaskInputToken, data, &reply) == android::OK)
         reply.readNullableStrongBinder(&token);
     return token;
 }
@@ -161,6 +161,37 @@ Return<bool> WaydroidTask::injectTaskTouch(uint32_t taskID, int32_t action, int6
         ALOGI("task %u: touch goes straight to its window", taskID);
     /* InputEventInjectionResult::SUCCEEDED */
     return result == 0;
+}
+
+Return<bool> WaydroidTask::setTaskHidden(uint32_t taskID, bool hidden) {
+    sp<IPlatform> platform = getPlatform();
+    bool applied = false;
+    if (platform == nullptr) {
+        ALOGE("setTaskHidden(%u): waydroidplatform service unavailable", taskID);
+        return false;
+    }
+    auto status = platform->setTaskHidden(taskID, hidden, &applied);
+    if (!status.isOk()) {
+        ALOGE("setTaskHidden(%u, %d) failed: %s", taskID, hidden, status.toString8().c_str());
+        return false;
+    }
+    return applied;
+}
+
+Return<bool> WaydroidTask::setTaskSize(uint32_t taskID, int32_t width, int32_t height) {
+    sp<IPlatform> platform = getPlatform();
+    bool applied = false;
+    if (platform == nullptr) {
+        ALOGE("setTaskSize(%u): waydroidplatform service unavailable", taskID);
+        return false;
+    }
+    auto status = platform->setTaskSize(taskID, width, height, &applied);
+    if (!status.isOk()) {
+        ALOGE("setTaskSize(%u, %dx%d) failed: %s", taskID, width, height,
+              status.toString8().c_str());
+        return false;
+    }
+    return applied;
 }
 
 Return<void> WaydroidTask::removeTask(uint32_t taskID) {
