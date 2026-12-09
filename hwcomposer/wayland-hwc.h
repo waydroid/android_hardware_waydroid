@@ -362,13 +362,6 @@ struct window {
 
     std::vector<layer> layers;
 
-    std::unique_ptr<buffer> snapshot_buffer;
-    /* Snapshot was attempted and is not possible for this window; don't
-     * requeue it every frame. */
-    bool snapshot_unavailable = false;
-    /* Frames spent waiting for the platform service to write this task's
-     * snapshot file before falling back (see snapshot_inactive_app_window). */
-    int snapshot_file_attempts = 0;
 
     std::string appID;
     std::string taskID;
@@ -423,11 +416,7 @@ struct window {
     std::chrono::steady_clock::time_point created_at = std::chrono::steady_clock::now();
 
     // Reset every hwc_set cycle
-    struct wl_region* input_region;
-    /* The present loop committed layers into this window last frame. */
-    bool drew_last_present = false;
     int lastLayer;
-    std::shared_ptr<buffer> last_layer_buffer;
 
     ~window();
 
@@ -626,9 +615,8 @@ struct cursor_handler {
     virtual int on_cursor_enter(display *display) = 0;
 };
 
-/* One Android task as the HAL knows it. Entries are pushed by WayDroidService
- * over IWaydroidWindow@1.3 (authoritative) or self-healed from TID layer
- * names when no event arrived (from_layer). Guarded by windowsMutex. */
+/* One Android task as the HAL knows it, pushed by WayDroidService over
+ * IWaydroidWindow@1.3. Guarded by windowsMutex. */
 struct task_info {
     std::string appID;
     std::string component;
@@ -637,7 +625,6 @@ struct task_info {
      * the task, and until the authoritative taskRemoved arrives this task's
      * layers must not recreate a window (teardown frames, task-ID reuse). */
     bool closing = false;
-    bool from_layer = false;
     std::chrono::steady_clock::time_point closing_since {};
 };
 
@@ -709,8 +696,8 @@ struct dying_task_conn {
 
 
 struct display {
-    /* The one connection that has always existed: full UI, single window,
-     * cursor and clipboard all live here. */
+    /* The one connection that has always existed: full UI, cursor and
+     * clipboard live here. */
     std::unique_ptr<wl_conn> ctl;
 
     int system_version;
@@ -767,7 +754,6 @@ struct display {
     uint32_t task_generation = 0;
     bool task_closing(const std::string &tid);
     void expire_closing_marks();
-    void note_task_from_layer(const std::string &tid, const std::string &aid);
     bool forget_task(const std::string &tid);
 
     std::map<uint32_t, task_stream> task_streams;
@@ -781,11 +767,6 @@ struct display {
      * thread, read on the binder threads, the conn worker and vsync -- so it
      * must stay atomic: a stale read opens a connection into full UI. */
     std::atomic<bool> task_streams_active {false};
-
-    /* The current mode gives every task its own window, so no one window is
-     * the Android display. False in full UI and single-window mode, where the
-     * one window *is* the display and its size is the display's size. */
-    std::atomic<bool> per_task_windows {false};
 
     /* Opening a connection blocks on connect plus a registry roundtrip, and
      * reaping one joins a dispatch thread. Neither may happen under
@@ -808,12 +789,6 @@ struct display {
      * animation -- and attaching them would repaint every card black, which
      * is the blanking the doze is meant to avoid. See apply_hwc_layer_to_window. */
     std::atomic<bool> dozing {false};
-
-    /* Some window has been ACTIVATED by the host at least once. Until then no
-     * card can be told apart by focus, so the display follows whichever one
-     * configures (single-window mode, and hosts that never activate).
-     * Write-once, read from the wayland thread. */
-    std::atomic<bool> seen_activation {false};
 
     /* Recursive, plus the owning thread, so request_frame can refuse to call
      * into the adapter under this lock. */
@@ -940,9 +915,6 @@ struct display {
 void
 handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
         uint32_t, uint32_t, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t, wl_fixed_t);
-
-void
-snapshot_inactive_app_window(struct display *display, struct window *window);
 
 void start_wl_health(struct display *display);
 void stop_wl_health(struct display *display);

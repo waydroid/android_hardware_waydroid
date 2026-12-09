@@ -184,7 +184,6 @@ Return<void> WaydroidWindow::taskCreated(uint32_t taskID, const hidl_string& pac
     auto &task = mDisplay->tasks[tid];
     task.appID = packageName;
     task.component = componentName;
-    task.from_layer = false;
     ALOGI("taskCreated %s %s/%s", tid.c_str(), packageName.c_str(), componentName.c_str());
     return Void();
 }
@@ -285,8 +284,7 @@ Return<void> WaydroidWindow::taskListSnapshot(
         if (!t.packageName.empty()) {
             task.appID = t.packageName;
             task.component = t.componentName;
-            task.from_layer = false;
-        }
+                }
         if (carries_focus)
             task.focused = t.focused;
         /* closing is deliberately kept: the task still being listed means

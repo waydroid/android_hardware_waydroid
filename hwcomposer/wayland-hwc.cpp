@@ -100,131 +100,6 @@ buffer::~buffer() {
         munmap(shm_data, size);
 }
 
-/* The platform service (WayDroidService) saves each task's WMS snapshot as
- * raw RGBA when the task leaves the foreground -- content captured by
- * Android's SnapshotController at transition start, i.e. before the next app
- * painted over it. Blit it into the SHM card buffer (nearest-neighbour if
- * sizes differ, RGBA -> wl ARGB8888 swizzle). */
-static bool load_task_snapshot_file(struct window *window, struct buffer *buf) {
-    std::string path = std::string("/data/waydroid_snapshots/") + window->taskID + ".raw";
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-        return false;
-
-    struct { uint32_t magic, width, height, row_bytes; } hdr;
-    bool ok = read(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr)
-              && hdr.magic == 0x57444150
-              && hdr.width > 0 && hdr.height > 0
-              && hdr.width < 16384 && hdr.height < 16384
-              && hdr.row_bytes >= hdr.width * 4;
-    if (ok) {
-        size_t src_size = (size_t)hdr.row_bytes * hdr.height;
-        std::vector<uint8_t> src(src_size);
-        ok = read(fd, src.data(), src_size) == (ssize_t)src_size;
-        if (ok) {
-            uint32_t dw = buf->metadata.width, dh = buf->metadata.height;
-            for (uint32_t y = 0; y < dh; y++) {
-                const uint8_t *srow = src.data() + (size_t)((uint64_t)y * hdr.height / dh) * hdr.row_bytes;
-                uint32_t *drow = (uint32_t *)buf->shm_data + (size_t)y * dw;
-                for (uint32_t x = 0; x < dw; x++) {
-                    uint32_t c = ((const uint32_t *)srow)[(uint64_t)x * hdr.width / dw];
-                    drow[x] = (c & 0xFF00FF00) | ((c & 0xFF0000) >> 16) | ((c & 0xFF) << 16);
-                }
-            }
-        }
-    }
-    close(fd);
-    /* One snapshot per backgrounding: a leftover file is content from an
-     * earlier switch, and showing it is worse than showing nothing. */
-    if (ok)
-        unlink(path.c_str());
-    return ok;
-}
-
-/* Frames to wait for the platform service to write this task's WMS snapshot
- * before falling back to a buffer readback. The card keeps its last live
- * frame meanwhile, so waiting costs nothing visually. */
-static constexpr int kSnapshotFileWaitFrames = 180;
-
-/* A gralloc handle whose fds are closed belongs to a buffer that was already
- * freed on the other side; reading it back is at best garbage. */
-static bool
-handle_fds_alive(buffer_handle_t handle)
-{
-    if (!handle)
-        return false;
-    for (int i = 0; i < handle->numFds; i++) {
-        if (fcntl(handle->data[i], F_GETFD) == -1)
-            return false;
-    }
-    return true;
-}
-
-// Call me from egl_worker_thread only!
-void snapshot_inactive_app_window(struct display *display, struct window *window) {
-    if (!window->layers[0].surface || !window->last_layer_buffer
-        || window->last_layer_buffer->isShm || window->snapshot_buffer) {
-        // Need a surface to draw and a non-SHM buffer to make snapshot from
-        return;
-    }
-
-    ALOGI("Making inactive window snapshot for %s", window->taskID.c_str());
-
-    auto old_buf = window->last_layer_buffer;
-
-    window->snapshot_buffer = create_shm_wl_buffer(window->conn, old_buf->metadata, old_buf->handle);
-    if (!window->snapshot_buffer) {
-        ALOGE("failed to create a wayland buffer for window snapshot");
-        return;
-    }
-
-    // FIXME won't work as expected if there are multiple surfaces
-    struct wl_surface *surface = window->layers[0].surface;
-
-    /* Prefer the WMS snapshot file on every gralloc: it is the content
-     * Android captured at transition start, and it needs no access to the
-     * task's buffers. A readback does: by the time a card is frozen the task
-     * has stopped drawing, SurfaceFlinger has freed its buffers, and the
-     * allocator can hand the same handle to another app -- which is how a
-     * card ends up showing a different app's frame. The platform service
-     * writes the file moments after the task defocuses, so wait for it; the
-     * card shows its last live frame in the meantime. */
-    bool from_file = load_task_snapshot_file(window, window->snapshot_buffer.get());
-    if (!from_file && ++window->snapshot_file_attempts < kSnapshotFileWaitFrames) {
-        window->snapshot_buffer = nullptr;
-        return;
-    }
-    if (!from_file) {
-        /* No snapshot was ever written (no SnapshotController transition, or
-         * the service is not running). Read the last buffer back as a last
-         * resort, and only while its handle is still alive. */
-        bool ok = handle_fds_alive(old_buf->handle);
-        if (ok) {
-            if (display->gtype == GrallocType::GRALLOC_ANDROID) {
-                /* The EGL readback aborts in mapper.pixel on this gralloc. */
-                ok = cpu_render_to_pixels(window->snapshot_buffer.get());
-            } else {
-                egl_render_to_pixels(display, window->snapshot_buffer.get());
-            }
-        }
-        if (!ok) {
-            /* Leave the card on its last live buffer rather than painting
-             * whatever the readback produced. */
-            window->snapshot_buffer = nullptr;
-            window->snapshot_unavailable = true;
-            return;
-        }
-    }
-    ALOGI("Frozen card %s#%s from %s", window->appID.c_str(), window->taskID.c_str(),
-          from_file ? "WMS snapshot" : "buffer readback");
-
-    wl_surface_attach(surface, window->snapshot_buffer->wl_buffer, 0, 0);
-    wl_surface_damage(surface, 0, 0, INT32_MAX, INT32_MAX);
-    wl_surface_commit(surface);
-
-    window->last_layer_buffer = nullptr;
-}
-
 /* Attach a task-stream buffer that was stashed while the window could not
  * take it (initial configure not acked yet, or card deactivated). Runs on the
  * wayland thread. */
@@ -256,8 +131,8 @@ xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
     auto window = static_cast<struct window *>(data);
 
     xdg_surface_ack_configure(surface, serial);
-    /* The present loop no longer commits a task card every frame, and a new
-     * window geometry only applies with a commit of this surface. */
+    /* The present loop does not commit task cards, and a new window
+     * geometry only applies with a commit of this surface. */
     if (window->configured && !window->conn->is_ctl)
         wl_surface_commit(window->surface);
 
@@ -543,37 +418,15 @@ set_card_hidden(struct display *display, struct window *window, bool hidden)
               !static_cast<bool>(ret) ? "has no area" : hidden ? "hidden" : "shown");
 }
 
-/* Whether this window's size may be taken as the Android display's size.
- * A card is not interchangeable with the display: in multi-window mode every
- * card lives on the ctl connection, so guarding on the connection alone let
- * *each* of them rewrite the display geometry. The IME toplevel doing that is
- * the reported keyboard open/close loop -- the host tiles it, every card
- * shrinks, the display shrinks, the insets change, the IME goes away. Own it
- * only when the window really is the whole display:
- *   - the full-UI / bootstrap toplevel (taskID "0");
- *   - the card the host has focused;
- *   - any card, while the host has never activated anything (single-window
- *     mode, and shells that do not use ACTIVATED at all).
- * Helper windows (taskID "none": InputMethod) never own it. */
+/* Whether this window's size may be taken as the Android display's size: the
+ * full-UI window always, a task card only while the host has it activated
+ * (task connections only report orientation changes of the active card). */
 static bool
 window_owns_display_geometry(struct window *window)
 {
-    struct display *display = window->conn->dpy;
-
-    /* Task connections only report orientation changes of the active card. */
-    if (!window->conn->is_ctl)
-        return display->task_streams_active && window->activated;
-    if (window->taskID == "none")
-        return false;
-    if (window->taskID == "0")
+    if (window->conn->is_ctl)
         return true;
-    /* Full UI and single-window mode: the one card is the display, whether or
-     * not the host has focused it. */
-    if (!display->per_task_windows.load())
-        return true;
-    if (window->activated)
-        return true;
-    return !display->seen_activation.load();
+    return window->conn->dpy->task_streams_active && window->activated;
 }
 
 static bool accept_card_geometry(struct window *window, int32_t width, int32_t height)
@@ -632,7 +485,7 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
     /* Rising edge of ACTIVATED: the host compositor (Lomiri) just gave this
      * toplevel focus, e.g. the user tapped its entry in the staged switcher.
      * Bring the matching Android task to the front so SurfaceFlinger starts
-     * sending its layers again (it currently shows a snapshot). setFocusedTask()
+     * streaming it again. setFocusedTask()
      * moves the task to top and resumes it. taskID "0"/"none" is the launcher /
      * full-ui surface, which has no app task to focus. */
     /* The screen_on belief can go stale (Android dozing on its own, a key
@@ -640,13 +493,8 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
      * becomes a no-op and Android never wakes again. KEY_WAKEUP is not a
      * toggle, so on real engagement force one regardless of belief — and do
      * it BEFORE setFocusedTask so the resume isn't swallowed by sleep. */
-    if (is_activated) {
-        /* Sticky: once any host has focused a card, an unfocused card is
-         * never the display any more (window_owns_display_geometry). */
-        display->seen_activation.store(true);
-        if (!window->activated)
-            force_screen_wakeup(display);
-    }
+    if (is_activated && !window->activated)
+        force_screen_wakeup(display);
 
     if (is_activated && !window->activated && display->task != nullptr
         && window->taskID != "none" && window->taskID != "0") {
@@ -655,14 +503,9 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
         // Show first: focusing a task Android has hidden leaves it stopped.
         set_card_hidden(display, window, false);
         display->task->setFocusedTask(display->card_focus_target(window->taskID));
-        /* The card is showing a frozen frame and setFocusedTask is a no-op
-         * for a task that is already top and resumed, so nothing here is
-         * guaranteed to produce a frame. Ask for one, and let the next
-         * background freeze again from scratch. The snapshot buffer itself
-         * stays: it is what is on screen until a live layer replaces it. */
+        /* setFocusedTask is a no-op for a task that is already top and
+         * resumed, so nothing here is guaranteed to produce a frame. */
         display->want_frame.store(true);
-        window->snapshot_unavailable = false;
-        window->snapshot_file_attempts = 0;
     } else if (is_activated) {
         /* Already activated, so no edge: the host re-configured a card it
          * still considers focused. Android may have moved on since. */
@@ -953,19 +796,7 @@ void surface_context::set_display_frame(hwc_rect_t rect, double scale) {
 }
 
 void window::reset_per_set_state() {
-    const bool had_layers = lastLayer > 0;
     lastLayer = 0;
-    /* last_layer_buffer is not per-commit state: it is the freeze source, and
-     * dropping it every frame left snapshot_inactive_app_window with nothing
-     * to snapshot from the second frame a card is absent onwards -- so its
-     * wait for the WMS snapshot file could never make progress. */
-    /* A new region rather than wl_region_subtract: Mir does not implement
-     * subtract (it only logs), so the old region kept every rect it got.
-     * Only the layers of the last frame add rects. */
-    if (input_region && had_layers) {
-        wl_region_destroy(input_region);
-        input_region = wl_compositor_create_region(conn->compositor);
-    }
 }
 
 void window::set_maximize(bool enabled) {
@@ -1025,8 +856,6 @@ window::~window() {
         wl_shell_surface_destroy(shell_surface);
     if (bg_buffer)
         wl_buffer_destroy(bg_buffer);
-    if (input_region)
-        wl_region_destroy(input_region);
     if (idle_inhibitor)
         zwp_idle_inhibitor_v1_destroy(idle_inhibitor);
 
@@ -1229,11 +1058,9 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
 
     struct wl_region *region = wl_compositor_create_region(conn->compositor);
     if (color.a == 0) {
+        /* A task card: input belongs to its content subsurface. */
         wl_surface_set_input_region(window->surface, region);
-        if (display->system_version >= 33)
-            window->input_region = region;
-        else
-            wl_region_destroy(region);
+        wl_region_destroy(region);
     }
     if (color.a == 255) {
         wl_region_add(region, 0, 0, display->width, display->height);
@@ -3783,22 +3610,6 @@ bool display::forget_task(const std::string &tid) {
     if (had_window)
         windows.erase(tid);
     return had_window;
-}
-
-/* A TID layer named a task the table doesn't know: repair it. Covers tasks
- * that predate a composer restart and any missed oneway event. */
-void display::note_task_from_layer(const std::string &tid, const std::string &aid) {
-    std::scoped_lock lock(windowsMutex);
-    auto it = tasks.find(tid);
-    if (it == tasks.end()) {
-        if (task_events_seen)
-            ALOGW("task %s (%s) seen in layers but never pushed by WMS; self-healed", tid.c_str(), aid.c_str());
-        auto &task = tasks[tid];
-        task.appID = aid;
-        task.from_layer = true;
-    } else if (it->second.appID.empty()) {
-        it->second.appID = aid;
-    }
 }
 
 window *open_windows::add(waydroid_hwc_composer_device_1 *pdev, const std::string& key, const std::string& aid, const std::string& tid, hwc_color_t color) {

@@ -54,8 +54,6 @@
 
 #include "modes/closed.h"
 #include "modes/full-ui.h"
-#include "modes/multi-window.h"
-#include "modes/single-window.h"
 
 using ::android::hardware::joinRpcThreadpool;
 
@@ -68,8 +66,6 @@ using ::vendor::waydroid::clipboard::implementation::WaydroidClipboard;
 
 using ::android::OK;
 using ::android::status_t;
-
-#define WINDOW_DECORATION_OUTSET 15
 
 namespace {
     /* See hwc_open: one wayland connection per streamed task. */
@@ -225,7 +221,7 @@ namespace {
             for (size_t l = 0; l < contents->numHwLayers; l++) {
                 const auto &layer_name = pdev->display->layer_names[l];
                 if (layer_name.rfind("BootAnimation#", 0) == 0) {
-                    // force single window mode during boot animation
+                    // show the full UI during the boot animation
                     active_apps = "Waydroid";
                     break;
                 }
@@ -233,54 +229,21 @@ namespace {
         }
 
         /*
-         * In prop "persist.waydroid.multi_windows" we detect HWC let SF render layers
-         * And just show the target client layer (single windows mode) or
-         * render each layers in wayland surface and subsurfaces.
-         * In prop "waydroid.active_apps" we choose what to be shown in window
-         * and here if HWC is in single mode we show the screen only if any task are in screen
-         * and in multi windows mode we group layers with same task ID in a wayland window.
-         *
-         * "waydroid.active_apps" prop can be:
-         * "none": No windows
-         * "Waydroid": Shows android screen in a single window
-         * "AppID": Shows apps in related windows as explained above
+         * "waydroid.active_apps" is "none" (no window), "Waydroid" (the whole
+         * Android screen in one window) or an app ID. An app is shown as task
+         * cards when per-app mode is on (persist.waydroid.multi_windows);
+         * otherwise the whole screen is shown.
          */
-        pdev->should_compose = pdev->use_subsurface || pdev->multi_windows;
-
-        /* Several cards at once, so no single window stands for the display
-         * (window_owns_display_geometry). Set before the mode is built. */
-        pdev->display->per_task_windows = pdev->multi_windows
-                && active_apps != "none" && active_apps != "Waydroid";
-
-        waydroid_mode *mode;
-        if (active_apps == "none") {
-            mode = new closed_mode();
-        } else if (active_apps == "Waydroid") {
-            /* The window already holds SF's composite; re-splitting it into
-             * subsurfaces only rebuilds every buffer on each geometry change
-             * (frequent on A16) and flashes the black background. */
-            pdev->should_compose = pdev->use_subsurface;
-            if (pdev->should_compose) {
-                mode = new compositing_full_ui_mode();
-            } else {
-                mode = new non_compositing_full_ui_mode();
-            }
-        } else if (!pdev->multi_windows) {
-            if (pdev->should_compose) {
-                mode = new compositing_single_window_mode();
-            } else {
-                mode = new non_compositing_single_window_mode();
-            }
-        } else if (pdev->task_streams) {
-            mode = new task_streams_mode();
+        if (pdev->multi_windows && active_apps != "none" && active_apps != "Waydroid") {
             set_task_streams_mode_active(pdev, true);
-            return std::unique_ptr<waydroid_mode>(mode);
-        } else {
-            assert(pdev->should_compose);
-            mode = new multi_window_mode();
+            return std::make_unique<task_streams_mode>();
         }
         set_task_streams_mode_active(pdev, false);
-        return std::unique_ptr<waydroid_mode>(mode);
+        if (active_apps == "none")
+            return std::make_unique<closed_mode>();
+        if (pdev->should_compose)
+            return std::make_unique<compositing_full_ui_mode>();
+        return std::make_unique<non_compositing_full_ui_mode>();
     }
 }
 
@@ -603,14 +566,6 @@ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 
         floor(hwc_layer->displayFrame.top / pdev->display->scale)
     );
 
-    if (window->input_region) {
-        wl_region_add(window->input_region,
-                      -WINDOW_DECORATION_OUTSET + floor(hwc_layer->displayFrame.left / pdev->display->scale),
-                      -WINDOW_DECORATION_OUTSET + floor(hwc_layer->displayFrame.top / pdev->display->scale),
-                      2*WINDOW_DECORATION_OUTSET + ceil((hwc_layer->displayFrame.right - hwc_layer->displayFrame.left) / pdev->display->scale),
-                      2*WINDOW_DECORATION_OUTSET + ceil((hwc_layer->displayFrame.bottom - hwc_layer->displayFrame.top) / pdev->display->scale));
-    }
-
     window->conn->layers[window_layer.surface] = {
             .x = hwc_layer->displayFrame.left,
             .y = hwc_layer->displayFrame.top };
@@ -620,12 +575,6 @@ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 
         wp_presentation_feedback_add_listener(feedback,&feedback_listener, pdev);
     }
 
-    window->last_layer_buffer = buf;
-
-    // Snapshot buffer should be detached by now, clean up
-    window->snapshot_buffer = nullptr;
-    window->snapshot_unavailable = false;
-    window->snapshot_file_attempts = 0;
 
     return 0;
 }
@@ -721,9 +670,9 @@ static void maybe_dump_hal_state(waydroid_hwc_composer_device_1 *pdev, hwc_displ
           pdev->display->tasks.size(), pdev->display->task_events_seen,
           pdev->display->task_generation);
     for (const auto &[tid, task] : pdev->display->tasks)
-        ALOGI("  task[%s] app=%s comp=%s focused=%d closing=%d from_layer=%d",
+        ALOGI("  task[%s] app=%s comp=%s focused=%d closing=%d",
               tid.c_str(), task.appID.c_str(), task.component.c_str(),
-              task.focused, task.closing, task.from_layer);
+              task.focused, task.closing);
 
     for (const auto &[id, window] : pdev->display->windows) {
         char conn_name[32];
@@ -731,12 +680,10 @@ static void maybe_dump_hal_state(waydroid_hwc_composer_device_1 *pdev, hwc_displ
             snprintf(conn_name, sizeof(conn_name), "ctl");
         else
             snprintf(conn_name, sizeof(conn_name), "task %u", window->conn->task_id);
-        ALOGI("  window[%s] conn=%s app=%s task=%s activated=%d outputs=%d suspended=%d shown=%d hold=%d geom=%d snapshot=%s freeze_src=%d",
+        ALOGI("  window[%s] conn=%s app=%s task=%s activated=%d outputs=%d suspended=%d shown=%d hold=%d geom=%d",
               id.c_str(), conn_name, window->appID.c_str(), window->taskID.c_str(),
               window->activated, window->outputs_entered, window->suspended,
-              window->ever_shown, window->hold_screen, window->owns_display_geometry,
-              window->snapshot_buffer ? "yes" : (window->snapshot_unavailable ? "unavailable" : "no"),
-              !!window->last_layer_buffer);
+              window->ever_shown, window->hold_screen, window->owns_display_geometry);
     }
     ALOGI("=== END HAL STATE DUMP ===");
 }
@@ -879,21 +826,12 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
 
     mode->post_processing(pdev, contents);
 
+    /* Task cards commit their own frames (post_task_buffer/scene). */
     for (auto& [key, window] : pdev->display->windows) {
-        /* A task card's frames commit themselves (post_task_buffer/scene). It
-         * needs this commit only for layers drawn here -- the keyboard or a
-         * system dialog -- and once more to drop their input region. */
-        const bool drew = window->lastLayer > 0;
-        if (!window->conn->is_ctl && !drew && !window->drew_last_present)
+        if (!window->conn->is_ctl)
             continue;
-        window->drew_last_present = drew;
-        if (window->input_region) {
-            wl_surface_set_input_region(window->surface, window->input_region);
-        }
         wl_surface_commit(window->surface);
         window->conn->health_present_commits++;
-        if (!window->conn->is_ctl)
-            wl_display_flush(window->conn->display);
     }
     wl_display_flush(pdev->display->ctl->display);
 
@@ -1185,8 +1123,13 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
     ALOGE("wayland display %p", pdev->display);
 
     pdev->gralloc_handler = gralloc_handler(pdev->display);
-    pdev->multi_windows = property_get_bool("persist.waydroid.multi_windows", false);
     pdev->task_streams = property_get_bool("persist.waydroid.task_streams", false);
+    /* Per-app windows are task cards, which SurfaceFlinger's task streams feed. */
+    pdev->multi_windows = property_get_bool("persist.waydroid.multi_windows", false);
+    if (pdev->multi_windows && !pdev->task_streams) {
+        ALOGW("multi window mode needs task streams; showing the full UI instead");
+        pdev->multi_windows = false;
+    }
     /* Bring-up switch for per-task connections, flipped by hand and rebuilt.
      * It cannot be a property: a new waydroid.* name is a fingerprint guest
      * apps can read, and persist.waydroid.task_streams cannot carry a level
@@ -1202,7 +1145,7 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
         pdev->multi_windows = false;
     }
     pdev->use_subsurface = property_get_bool("persist.waydroid.use_subsurface", false);
-    pdev->should_compose = pdev->use_subsurface || pdev->multi_windows;
+    pdev->should_compose = pdev->use_subsurface;
     if (pdev->should_compose && !pdev->display->ctl->subcompositor) {
         ALOGW("usage of subsurfaces requested but wl_subcompositor is not supported. Disabling it.");
         pdev->should_compose = false;
