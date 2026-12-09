@@ -418,6 +418,7 @@ struct scene_worker {
         /* Synchronized subsurfaces: one parent commit shows the scene. */
         wl_surface_commit(w->surface);
         wl_display_flush(conn->display);
+        conn->health_scene_posts++;
     }
 };
 

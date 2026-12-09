@@ -891,6 +891,7 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
             wl_surface_set_input_region(window->surface, window->input_region);
         }
         wl_surface_commit(window->surface);
+        window->conn->health_present_commits++;
         if (!window->conn->is_ctl)
             wl_display_flush(window->conn->display);
     }

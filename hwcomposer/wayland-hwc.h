@@ -208,6 +208,13 @@ struct wl_conn {
 
     pthread_t wayland_thread; // constant after init
 
+    /* For wl-health.cpp: when the host last sent us anything, and what we
+     * wrote since its last sample. */
+    std::atomic<int64_t> health_last_event_ns {0};
+    std::atomic<uint32_t> health_present_commits {0};
+    std::atomic<uint32_t> health_stream_posts {0};
+    std::atomic<uint32_t> health_scene_posts {0};
+
     struct wl_display *display;
     struct wl_registry *registry;
     struct wl_compositor *compositor;
@@ -909,6 +916,12 @@ struct display {
     bool resize_quit = false;
     std::thread resize_thread;
 
+    /* wl-health.cpp's sampler. */
+    std::mutex health_mutex;
+    std::condition_variable health_cond;
+    bool health_quit = false;
+    std::thread health_thread;
+
     /* Set when a card is activated but the HAL has nothing new to show for
      * it: SurfaceFlinger only asks again when it composites, so a frame has
      * to be requested. Consumed on the vsync thread -- procs->invalidate on
@@ -930,6 +943,9 @@ handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
 
 void
 snapshot_inactive_app_window(struct display *display, struct window *window);
+
+void start_wl_health(struct display *display);
+void stop_wl_health(struct display *display);
 
 struct display *
 create_display(const char* gralloc);

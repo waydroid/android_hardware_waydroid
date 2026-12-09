@@ -1900,6 +1900,7 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
             wp_viewport_set_destination(layer.viewport, display->width, display->height);
         wl_surface_commit(layer.surface);
         wl_display_flush(conn->display);
+        conn->health_stream_posts++;
     }
 
     sb.busy = true;
@@ -2555,6 +2556,10 @@ touch_handle_down(void *data, struct wl_touch *,
     }
 
     struct wl_conn *conn = (struct wl_conn *)data;
+    /* Android disables the touchscreen while asleep: this tap is lost. */
+    if (conn->dpy->dozing)
+        ALOGW("wl-health: touch down on %s while Android dozes (screen_on=%d)",
+              conn->is_ctl ? "ctl" : std::to_string(conn->task_id).c_str(), conn->dpy->screen_on);
     struct display *display = conn->dpy;
     struct input_event event[6];
     struct timespec rt;
@@ -4043,15 +4048,20 @@ static void* wl_conn_thread(void* data) {
     setpriority(PRIO_PROCESS, 0, HAL_PRIORITY_URGENT_DISPLAY);
 
     while (true) {
-        if (wl_display_dispatch(conn->display) != -1)
+        if (wl_display_dispatch(conn->display) != -1) {
+            conn->health_last_event_ns = systemTime(SYSTEM_TIME_MONOTONIC);
             continue;
+        }
 
         conn->wl_alive = false;
 
         /* Torn down on purpose, or a task connection whose session is simply
          * gone: exit and let the joiner clean up. Only ctl is reconnected. */
         if (conn->stopping || !conn->is_ctl) {
-            ALOGI("*** %s: connection closed; ending dispatch", __PRETTY_FUNCTION__);
+            const int err = wl_display_get_error(conn->display);
+            ALOGI("*** %s: task %u connection closed (stopping=%d err=%s); ending dispatch",
+                  __PRETTY_FUNCTION__, conn->task_id, (bool)conn->stopping,
+                  err ? strerror(err) : "-");
             return nullptr;
         }
 
@@ -4373,6 +4383,7 @@ create_display(const char *gralloc)
         display->task_input = ::vendor::waydroid::task::V1_1::IWaydroidTask::castFrom(display->task);
     display->deactivate_thread = std::thread(deactivate_worker, display);
     display->resize_thread = std::thread(resize_worker, display);
+    start_wl_health(display);
     display->conn_worker_thread = std::thread(conn_worker, display);
     return display;
 }
@@ -4380,6 +4391,8 @@ create_display(const char *gralloc)
 void
 destroy_display(struct display *display)
 {
+    /* It samples ctl->display, which wl_conn_stop frees. */
+    stop_wl_health(display);
     wl_conn_stop(display->ctl.get());
 
     /* Every task connection has its own dispatch thread running on its own
