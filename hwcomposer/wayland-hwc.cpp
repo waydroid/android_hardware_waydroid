@@ -282,7 +282,7 @@ do_hotplug(struct display *display) {
 /* Grace before concluding "no Waydroid toplevel is engaged" and dozing.
  * Deliberately lazy: brief focus loss (a drawer peek, an A->B switch, reading
  * a notification) must not pause apps. Closing all cards and host visibility
- * loss doze through the immediate visibility path instead; this timer is only
+ * loss doze after the shorter kHiddenDozeGrace instead; this timer is only
  * insurance for host states that emit no visibility signal. Tunable via
  * persist.waydroid.unfocused_doze_ms; 0 disables the unfocused doze. */
 static constexpr int32_t kUnfocusedDozeDefaultMs = 10000;
@@ -410,6 +410,11 @@ set_card_hidden(struct display *display, struct window *window, bool hidden)
     if (display->task_input == nullptr || window->taskID == "none" || window->taskID == "0")
         return;
     uint32_t card = std::stoul(window->taskID);
+    if (hidden) {
+        auto until = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        display->raise_quiet_until_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                until.time_since_epoch()).count());
+    }
     auto ret = display->task_input->setTaskHidden(card, hidden);
     if (!ret.isOk())
         ALOGW("setTaskHidden(%u, %d): %s", card, hidden, ret.description().c_str());
@@ -443,18 +448,35 @@ static bool accept_card_geometry(struct window *window, int32_t width, int32_t h
     return true;
 }
 
+/* Grace before dozing once the host hides every card: covers a card switch
+ * that hides one window before showing the next, and the lock screen
+ * flashing over an app. */
+static constexpr auto kHiddenDozeGrace = std::chrono::seconds(2);
+
 /* (Re)start the grace timer; deactivate_worker re-checks state once it
- * expires. Safe to call repeatedly -- each call just pushes the deadline. */
+ * expires. Safe to call repeatedly -- each call just pushes the deadline,
+ * unless "extend" is false, which only ever brings it closer. */
 static void
-arm_deactivate_check(struct display *display)
+arm_deactivate_check(struct display *display, std::chrono::milliseconds grace,
+                     bool extend = true)
 {
-    auto grace = unfocused_doze_grace();
     if (grace <= std::chrono::milliseconds::zero())
         return;
     std::scoped_lock lock(display->deactivate_mutex);
-    display->deactivate_deadline = std::chrono::steady_clock::now() + grace;
+    auto deadline = std::chrono::steady_clock::now() + grace;
+    if (!extend && display->deactivate_armed && display->deactivate_deadline < deadline)
+        return;
+    display->deactivate_deadline = deadline;
     display->deactivate_armed = true;
     display->deactivate_cond.notify_one();
+}
+
+/* Whether the host has this card out of sight: its suspended state when it
+ * reports one, otherwise focus loss is the only hint. */
+static bool
+card_hidden_by_host(const struct window *window)
+{
+    return window->conn->reports_suspended ? window->suspended : !window->activated;
 }
 
 static void
@@ -466,19 +488,15 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
     struct display *display = window->conn->dpy;
 
     bool is_activated = false;
-#ifdef XDG_TOPLEVEL_STATE_SUSPENDED
     bool is_suspended = false;
-#endif
     if (states) {
         const uint32_t *state = static_cast<const uint32_t *>(states->data);
         const size_t count = states->size / sizeof(uint32_t);
         for (size_t i = 0; i < count; i++) {
             if (state[i] == XDG_TOPLEVEL_STATE_ACTIVATED)
                 is_activated = true;
-#ifdef XDG_TOPLEVEL_STATE_SUSPENDED
             else if (state[i] == XDG_TOPLEVEL_STATE_SUSPENDED)
                 is_suspended = true;
-#endif
         }
     }
 
@@ -519,32 +537,28 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
      * B's ACTIVATED can arrive right after A's deactivation, and enter/leave
      * flapping is known. */
     bool activation_edge = is_activated != window->activated;
-
-    if (!is_activated && window->activated && display->task != nullptr)
-        set_card_hidden(display, window, true);
+    bool suspended_edge = is_suspended != window->suspended;
+    const bool was_hidden = card_hidden_by_host(window);
 
     window->activated = is_activated;
+    window->suspended = is_suspended;
+    const bool hidden = card_hidden_by_host(window);
 
-    if (activation_edge)
+    /* Stop a card's apps while the host has it out of sight. The rising
+     * ACTIVATED edge above already showed it. */
+    if (hidden != was_hidden && display->task != nullptr
+            && !(is_activated && activation_edge))
+        set_card_hidden(display, window, hidden);
+
+    if (activation_edge || suspended_edge)
         update_screen_power(display);
 
-    /* Reactivated card: show the freshest frame that was withheld while it
-     * was deactivated (post_task_buffer stashes instead of attaching then).
-     * Not before the initial configure is acked — the surface handler covers
+    /* Card back in sight: show the freshest frame that was withheld while it
+     * was hidden (post_task_buffer stashes instead of attaching then). Not
+     * before the initial configure is acked — the surface handler covers
      * that case. */
-    if (is_activated && activation_edge && window->configured)
+    if (was_hidden && !hidden && window->configured)
         attach_pending_stream_buffer(window);
-
-#ifdef XDG_TOPLEVEL_STATE_SUSPENDED
-    /* suspended (xdg-shell v6+) is the explicit "content not visible" signal,
-     * which covers minimize. Feed it into the screen-power decision. Compiled
-     * in only when the protocol header is new enough; harmless if the host
-     * never sends it. */
-    if (window->suspended != is_suspended) {
-        window->suspended = is_suspended;
-        update_screen_power(display);
-    }
-#endif
 
     if (width <= 1 || height <= 1) {
 		/* Compositor is deferring to us */
@@ -672,9 +686,21 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
     }
 }
 
+static void
+xdg_toplevel_handle_configure_bounds(void *, struct xdg_toplevel *, int32_t, int32_t)
+{
+}
+
+static void
+xdg_toplevel_handle_wm_capabilities(void *, struct xdg_toplevel *, struct wl_array *)
+{
+}
+
 static const struct xdg_toplevel_listener xdg_toplevel_listener = {
     xdg_toplevel_handle_configure,
     xdg_toplevel_handle_close,
+    xdg_toplevel_handle_configure_bounds,
+    xdg_toplevel_handle_wm_capabilities,
 };
 
 void
@@ -1338,11 +1364,24 @@ static const struct xdg_activation_token_v1_listener activation_token_listener =
  * not implement it, so this is inert under Lomiri and works on wlroots and
  * KWin. A serial we were given for a real input event is the compositor's
  * focus-stealing check; without one a host may only mark the card urgent. */
+static bool
+raise_is_quiet(struct display *display, const std::string &key)
+{
+    int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (now >= display->raise_quiet_until_ns.load())
+        return false;
+    ALOGI("not raising %s: focus moved by a card we just hid", key.c_str());
+    return true;
+}
+
 /* A launch focuses its task before SurfaceFlinger has composed anything for
  * it, so there is no card to raise yet. Remember the task and raise its window
  * when it is created. Caller must hold windowsMutex. */
 void note_pending_raise(struct display *display, const std::string &taskID)
 {
+    if (raise_is_quiet(display, taskID))
+        return;
     display->pending_raise_tid = taskID;
 }
 
@@ -1365,6 +1404,8 @@ void request_window_activation(struct window *window)
     /* Keyed as open_windows keys it: a task by its id, anything else by app. */
     const std::string &key = (window->taskID != "0" && window->taskID != "none")
             ? window->taskID : window->appID;
+    if (raise_is_quiet(conn->dpy, key))
+        return;
     auto *pending = new pending_activation{conn, key};
     auto *token = xdg_activation_v1_get_activation_token(conn->activation);
     xdg_activation_token_v1_add_listener(token, &activation_token_listener, pending);
@@ -1431,12 +1472,13 @@ static bool any_window_engaged(struct display *display) {
 void update_screen_power(struct display *display) {
     std::scoped_lock lock(display->windowsMutex);
     if (!any_window_visible(display)) {
-        set_screen_state(display, false);
+        if (display->screen_on)
+            arm_deactivate_check(display, kHiddenDozeGrace, false);
     } else if (any_window_engaged(display)) {
         set_screen_state(display, true);
     } else if (display->screen_on) {
         /* Visible but nothing engaged: debounce, then doze if it stays so. */
-        arm_deactivate_check(display);
+        arm_deactivate_check(display, unfocused_doze_grace());
     }
 }
 
@@ -1447,7 +1489,7 @@ static void deactivate_settled_check(struct display *display) {
     std::scoped_lock lock(display->windowsMutex);
     if (!display->screen_on)
         return;
-    if (any_window_engaged(display))
+    if (any_window_visible(display) && any_window_engaged(display))
         return;
     set_screen_state(display, false);
 }
@@ -1706,7 +1748,7 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
      * current content. Android focus does not matter: each card has its own
      * task display area, so an unfocused card is still live. Only once the
      * card has content: a fresh launch posts before activation lands. */
-    if (stream.attached_slot != UINT32_MAX && !w->activated) {
+    if (stream.attached_slot != UINT32_MAX && card_hidden_by_host(w)) {
         w->pending_stream_buffer = sb.buf;
         stream.released.push_back(slot);
         return 0;
@@ -1795,7 +1837,7 @@ int update_task_list(struct waydroid_hwc_composer_device_1 *pdev,
                                   stream->second.scene_active);
         if (has_content) {
             auto it = display->windows.find(tid);
-            if (it != display->windows.end() && !it->second->activated)
+            if (it != display->windows.end() && card_hidden_by_host(it->second.get()))
                 continue;
         } else if (display->task_events_seen && !display->card_focused(tid)) {
             /* Nothing to show and not the task in front: SurfaceFlinger has
@@ -3438,7 +3480,8 @@ registry_handle_global(void *data, struct wl_registry *registry,
                 id, &wl_subcompositor_interface, 1);
     } else if (strcmp(interface, "xdg_wm_base") == 0) {
         conn->wm_base = (struct xdg_wm_base*)wl_registry_bind(registry,
-                id, &xdg_wm_base_interface, 1);
+                id, &xdg_wm_base_interface, std::min(version, 6U));
+        conn->reports_suspended = version >= XDG_TOPLEVEL_STATE_SUSPENDED_SINCE_VERSION;
         xdg_wm_base_add_listener(conn->wm_base, &xdg_wm_base_listener, conn);
     } else if(strcmp(interface, "wl_shell") == 0) {
         conn->shell = (struct wl_shell *)wl_registry_bind(

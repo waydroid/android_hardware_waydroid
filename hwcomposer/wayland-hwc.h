@@ -231,6 +231,9 @@ struct wl_conn {
     struct android_wlegl *android_wlegl;
     struct zwp_linux_dmabuf_v1 *dmabuf;
     struct xdg_wm_base *wm_base;
+    /* xdg-shell v6+: the host sends xdg_toplevel's suspended state, so a
+     * card's visibility no longer has to be guessed from its focus. */
+    bool reports_suspended = false;
     struct zwp_tablet_manager_v2* tablet_manager;
     struct zwp_tablet_seat_v2 *tablet_seat;
     struct zwp_pointer_constraints_v1 *pointer_constraints;
@@ -906,6 +909,11 @@ struct display {
     /* Task whose card Android brought to front before the card existed.
      * Guarded by windowsMutex; see note_pending_raise. */
     std::string pending_raise_tid;
+
+    /* Hiding a card moves Android focus to another task, and often straight
+     * back. Those focus changes are ours, not the user's: no raise before
+     * this steady_clock time (ns). */
+    std::atomic<int64_t> raise_quiet_until_ns {0};
 
     /* Applies posted scenes in order and signals scene release points.
      * Created on the first scene; lives as long as the process. */
