@@ -953,13 +953,18 @@ void surface_context::set_display_frame(hwc_rect_t rect, double scale) {
 }
 
 void window::reset_per_set_state() {
+    const bool had_layers = lastLayer > 0;
     lastLayer = 0;
     /* last_layer_buffer is not per-commit state: it is the freeze source, and
      * dropping it every frame left snapshot_inactive_app_window with nothing
      * to snapshot from the second frame a card is absent onwards -- so its
      * wait for the WMS snapshot file could never make progress. */
-    if (input_region) {
-        wl_region_subtract(input_region, 0, 0, INT_MAX, INT_MAX);
+    /* A new region rather than wl_region_subtract: Mir does not implement
+     * subtract (it only logs), so the old region kept every rect it got.
+     * Only the layers of the last frame add rects. */
+    if (input_region && had_layers) {
+        wl_region_destroy(input_region);
+        input_region = wl_compositor_create_region(conn->compositor);
     }
 }
 
