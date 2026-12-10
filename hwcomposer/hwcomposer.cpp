@@ -1065,6 +1065,10 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
 
     open_windows::clear_stale_props();
 
+    /* A peer closing a pipe we write to (a paste target, the input FIFOs)
+     * must fail that write, not kill the composer and with it all of Android. */
+    signal(SIGPIPE, SIG_IGN);
+
     waydroid_hwc_composer_device_1 *pdev = new waydroid_hwc_composer_device_1();
     if (!pdev) {
         ALOGE("%s failed to allocate dev", __FUNCTION__);

@@ -246,6 +246,9 @@ struct wl_conn {
     struct wp_fractional_scale_manager_v1 *fractional_scale_manager;
     struct wl_data_device_manager *data_device_manager;
     struct wl_data_device *data_device;
+    /* MIME types of the offer being announced; only this connection's
+     * dispatch thread touches it. */
+    std::list<std::string> clipboard_offer_mime_types;
 
     /* Host format/modifier advertisement of this connection. */
     std::unordered_set<uint32_t> formats;
@@ -820,8 +823,10 @@ struct display {
     };
     recursive_mutex_owned windowsMutex;
 
+    /* Written by binder threads and by the selection readers. */
+    std::mutex clipboard_mutex;
     std::string clipboard;
-    std::list<std::string> clipboard_offer_mime_types;
+    uint64_t clipboard_gen = 0;
     /* Which connection the host gave keyboard focus to; empty means ctl. The
      * selection and its serial belong to the focused client, so with a
      * session per task the clipboard has to follow focus. Stored as a task ID
