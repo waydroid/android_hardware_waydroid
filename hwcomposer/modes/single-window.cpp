@@ -25,6 +25,8 @@
 
 #include "single-window.h"
 
+#include <cctype>
+
 #include <log/log.h>
 #include <cutils/properties.h>
 
@@ -49,6 +51,47 @@ int single_window_mode_base::setup_set(waydroid_hwc_composer_device_1* pdev, hwc
     return 0;
 }
 
+static bool layer_belongs_to_app(const std::string &layer_aid, const std::string &app_id) {
+    if (app_id.empty())
+        return false;
+    // RawName layers look like "<package>/<activity>(BLAST)" or
+    // "SurfaceView[<package>/<activity>](BLAST)".
+    const std::string prefix = app_id + "/";
+    for (auto pos = layer_aid.find(prefix); pos != std::string::npos; pos = layer_aid.find(prefix, pos + 1)) {
+        if (pos == 0)
+            return true;
+        const char before = layer_aid[pos - 1];
+        if (!isalnum(static_cast<unsigned char>(before)) && before != '.' && before != '_')
+            return true;
+    }
+    return false;
+}
+
+/*
+ * Buffer layers are not always reported with the "TID:<task id>#" prefix:
+ * a SurfaceView/BLAST layer (games, video players) can be the only HWC layer
+ * and carry its own name. The mode object is recreated on every frame, so
+ * without a TID layer target_layer_tid stays empty, should_show() is false
+ * and the app window stops updating while it is still mapped.
+ * Recover the target from the window already open for the app that owns
+ * one of the layers of this frame.
+ */
+void single_window_mode_base::find_target_from_open_window(waydroid_hwc_composer_device_1 *pdev) {
+    for (const auto &layer_info : layer_infos.container()) {
+        if (layer_info.type != LayerSplitType::RawName)
+            continue;
+        for (auto const& [key, window] : pdev->display->windows) {
+            if (key == "Waydroid" || pdev->display->ignored_apps.count(key) != 0)
+                continue;
+            if (layer_belongs_to_app(layer_info.aid, window->appID)) {
+                target_layer_tid = key;
+                target_layer_aid = window->appID;
+                return;
+            }
+        }
+    }
+}
+
 int single_window_mode_base::cleanup_stale_windows(waydroid_hwc_composer_device_1* pdev,
                                                    hwc_display_contents_1_t*) {
     auto first_tid_layer = std::find_if(layer_infos.container().cbegin(), layer_infos.container().cend(), [&](const auto& layer_info){
@@ -62,6 +105,8 @@ int single_window_mode_base::cleanup_stale_windows(waydroid_hwc_composer_device_
             target_layer_tid = first_tid_layer->tid;
             target_layer_aid = first_tid_layer->aid;
         }
+    } else {
+        find_target_from_open_window(pdev);
     }
 
     // Close leftover window from full-ui mode
