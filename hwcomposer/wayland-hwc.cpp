@@ -85,8 +85,10 @@ using ::android::hardware::hidl_string;
 struct buffer;
 
 buffer::~buffer() {
-    wl_buffer_destroy(wl_buffer);
-    if (isShm)
+    // create_shm_wl_buffer() can bail out before either of these exists
+    if (wl_buffer)
+        wl_buffer_destroy(wl_buffer);
+    if (isShm && shm_data && shm_data != MAP_FAILED)
         munmap(shm_data, size);
 }
 
