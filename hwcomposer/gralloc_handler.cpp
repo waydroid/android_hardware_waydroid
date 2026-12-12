@@ -25,7 +25,9 @@
 
 #include "gralloc_handler.h"
 
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 
 #include <linux/memfd.h>
@@ -83,11 +85,24 @@ std::unique_ptr<buffer> create_shm_wl_buffer(display *display, const buffer_meta
     auto shm_format = ConvertHalFormatToShm(metadata.format);
     assert(shm_format >= 0);
 
+    if (size <= 0) {
+        ALOGE("invalid shm buffer size %ux%u", metadata.width, metadata.height);
+        return nullptr;
+    }
+
     int fd = syscall(SYS_memfd_create, "buffer", MFD_ALLOW_SEALING);
-    ftruncate(fd, size);
+    if (fd < 0) {
+        ALOGE("memfd_create failed: %s", strerror(errno));
+        return nullptr;
+    }
+    if (ftruncate(fd, size) < 0) {
+        ALOGE("ftruncate failed: %s", strerror(errno));
+        close(fd);
+        return nullptr;
+    }
     buf->shm_data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (buf->shm_data == MAP_FAILED) {
-        ALOGE("mmap failed");
+        ALOGE("mmap failed: %s", strerror(errno));
         close(fd);
         return nullptr;
     }
