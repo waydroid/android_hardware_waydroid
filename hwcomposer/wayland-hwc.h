@@ -407,6 +407,8 @@ struct window {
      * Used to detect the rising edge so a Lomiri-driven focus/raise of this
      * toplevel brings the matching Android task to the front exactly once. */
     bool activated = false;
+    /* Whether the host ever activated it; see watch_raise. */
+    bool ever_activated = false;
 
     /* Whether this window's configured size is the Android display's size.
      * Only ever true for one window at a time; see window_owns_display_geometry. */

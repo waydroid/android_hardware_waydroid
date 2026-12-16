@@ -657,6 +657,8 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
 
     window->activated = is_activated;
     window->suspended = is_suspended;
+    if (is_activated)
+        window->ever_activated = true;
     const bool hidden = card_hidden_by_host(window);
 
     /* Stop a card's apps while the host has it out of sight. The rising
@@ -1461,6 +1463,41 @@ static void set_screen_state(struct display *display, bool on) {
     }
 }
 
+/* Now and then qtmir never binds a new task connection to its app (seen
+ * right after a session start): the window stays behind the splash and is
+ * never activated, and relaunching does not help. Reopen it once. */
+static void
+watch_raise(struct display *display, struct wl_conn *conn, const std::string &key)
+{
+    static std::mutex retried_mutex;
+    static std::set<std::string> retried;
+    {
+        std::scoped_lock lock(retried_mutex);
+        if (retried.count(key))
+            return;
+    }
+    std::thread([display, conn, key]() {
+        std::this_thread::sleep_for(std::chrono::seconds(3));
+        std::scoped_lock lock(display->windowsMutex);
+        /* Still the same connection: a detach would have removed the window. */
+        auto win = display->windows.find(key);
+        if (win == display->windows.end() || win->second->conn != conn
+                || win->second->ever_activated)
+            return;
+        auto task = display->tasks.find(key);
+        if (task == display->tasks.end() || !task->second.focused)
+            return;
+        {
+            std::scoped_lock retried_lock(retried_mutex);
+            if (!retried.insert(key).second)
+                return;
+        }
+        ALOGW("task %s: host never activated its window, reopening the connection", key.c_str());
+        conn->wl_alive.store(false);
+        display->want_frame.store(true);
+    }).detach();
+}
+
 /* An activation token is a round trip: the host answers with a string, and
  * only then can we ask for the raise. The window may be gone by then, so
  * carry its identity rather than its pointer. */
@@ -1485,6 +1522,8 @@ activation_token_done(void *data, struct xdg_activation_token_v1 *token,
             xdg_activation_v1_activate(pending->conn->activation, token_str,
                                        it->second->surface);
             wl_display_flush(pending->conn->display);
+            if (!pending->conn->is_ctl)
+                watch_raise(display, pending->conn, pending->key);
         }
     }
 
