@@ -1211,9 +1211,13 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
         xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
 
     struct wl_region *region = wl_compositor_create_region(conn->compositor);
-    if (color.a == 0) {
-        /* A task card: input belongs to its content subsurface. */
+    /* A transparent full-display window must not eat input. A task card keeps
+     * its input region: qtmir delivers the pointer only inside the root
+     * surface's input bounds, so an empty one never sees a click. */
+    if (color.a == 0 && (taskID == "0" || taskID == "none")) {
         wl_surface_set_input_region(window->surface, region);
+        wl_region_destroy(region);
+    } else if (color.a == 0) {
         wl_region_destroy(region);
     }
     if (color.a == 255) {
@@ -2068,6 +2072,9 @@ keyboard_handle_leave(void *data, struct wl_keyboard *,
         if (!conn->is_ctl && display->focus_task == conn->task_id)
             display->focus_task.reset();
     }
+    /* Their releases go to whichever surface has the keyboard next. */
+    conn->metaDown = false;
+    conn->hostShortcutKeys.reset();
 
     for (size_t i = 0; i < display->keysDown.size(); i++) {
         if (display->keysDown[i] == WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -2084,6 +2091,23 @@ keyboard_handle_key(void *data, struct wl_keyboard *,
     if (key == KEY_POWER)
         return;
     struct wl_conn *conn = (struct wl_conn *)data;
+    /* On a card the host is the window manager: its Super shortcuts must not
+     * also drive Android's (Meta+Ctrl+Down moves the task into a desk). */
+    if (!conn->is_ctl && key < KEY_CNT) {
+        const bool pressed = state == WL_KEYBOARD_KEY_STATE_PRESSED;
+        if (key == KEY_LEFTMETA || key == KEY_RIGHTMETA) {
+            conn->metaDown = pressed;
+            return;
+        }
+        if (pressed && conn->metaDown) {
+            conn->hostShortcutKeys.set(key);
+            return;
+        }
+        if (!pressed && conn->hostShortcutKeys.test(key)) {
+            conn->hostShortcutKeys.reset(key);
+            return;
+        }
+    }
     /* The key belongs to the card the host keyboard is on, whatever Android
      * has focused. Set before writing it: the HAL call returns once the
      * dispatcher knows. */
@@ -2117,10 +2141,12 @@ static void gesture_swipe_begin(struct wl_conn* conn, uint32_t id);
 static void gesture_swipe_update(struct wl_conn* conn, uint32_t axis, int value);
 static void gesture_swipe_end(struct wl_conn* conn);
 
+static void pointer_send_position(struct wl_conn *conn, wl_fixed_t sx, wl_fixed_t sy);
+
 static void
 pointer_handle_enter(void *data, struct wl_pointer *,
                      uint32_t serial, struct wl_surface *surface,
-                     wl_fixed_t, wl_fixed_t)
+                     wl_fixed_t sx, wl_fixed_t sy)
 {
     if (!surface) {
         // The surface this enter event corresponds to was already destroyed
@@ -2138,6 +2164,7 @@ pointer_handle_enter(void *data, struct wl_pointer *,
      * disconnect and hwc_set recreating it. */
     if (conn->is_ctl && display->cursor_handler)
         display->cursor_handler->on_cursor_enter(display);
+    pointer_send_position(conn, sx, sy);
 }
 
 static void
@@ -2149,11 +2176,12 @@ pointer_handle_leave(void *data, struct wl_pointer *,
     conn->pointer_surface = NULL;
 }
 
+/* Report the pointer at surface-local sx,sy. Enter carries a position too: a
+ * click that follows it with no motion in between must not land where the
+ * pointer last moved on another surface. */
 static void
-pointer_handle_motion(void *data, struct wl_pointer *,
-                      uint32_t, wl_fixed_t sx, wl_fixed_t sy)
+pointer_send_position(struct wl_conn *conn, wl_fixed_t sx, wl_fixed_t sy)
 {
-    struct wl_conn *conn = (struct wl_conn *)data;
     struct display *display = conn->dpy;
     struct input_event event[5];
     struct timespec rt;
@@ -2191,6 +2219,13 @@ pointer_handle_motion(void *data, struct wl_pointer *,
     res = write(display->input_fd[INPUT_POINTER], &event, sizeof(event));
     if (res < sizeof(event))
         ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
+}
+
+static void
+pointer_handle_motion(void *data, struct wl_pointer *,
+                      uint32_t, wl_fixed_t sx, wl_fixed_t sy)
+{
+    pointer_send_position((struct wl_conn *)data, sx, sy);
 }
 
 void

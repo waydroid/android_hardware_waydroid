@@ -48,6 +48,8 @@
 #include <deque>
 #include <list>
 #include <set>
+#include <bitset>
+#include <linux/input-event-codes.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <hardware/hwcomposer.h>
@@ -288,6 +290,10 @@ struct wl_conn {
     double wheelAccumulatorY;
     bool wheelEvtIsDiscrete;
     bool wheelEvtIsTouchpad;
+
+    /* Super and the keys pressed with it: host shortcuts, kept from Android. */
+    bool metaDown = false;
+    std::bitset<KEY_CNT> hostShortcutKeys;
 
     /* Pointer and gesture state, all in this connection's surface space. The
      * previous position from another connection would emit a screen-wide
