@@ -374,6 +374,13 @@ struct window {
 
     std::atomic<bool> configured;
 
+    /* Last size the host configured, 0 until one names a size. A card's root
+     * surface is committed at it: Mir takes any other committed size as the
+     * client's choice and then sends no configure back to the old size.
+     * Written on the Wayland thread. */
+    std::atomic<int32_t> configured_width {0};
+    std::atomic<int32_t> configured_height {0};
+
     /* First task-stream buffer posted before the initial xdg configure was
      * acked; attached from the configure handler (xdg-shell forbids attaching
      * earlier). Guarded by windowsMutex. */
@@ -489,6 +496,12 @@ void take_pending_raise(struct display *display, struct window *window);
  * closing task, -EBUSY for a busy slot, -EINVAL on import failure. The
  * buffer handle is only borrowed (fds are dup'ed by libwayland at marshal
  * time); fenceFd is borrowed too. */
+/* Points a card surface's viewport at the part of a frame its Android area
+ * fills. buffer_width/height bound the source; pass 1x1 for a solid backing. */
+std::pair<int32_t, int32_t> set_card_viewport(const struct window *window,
+                                              struct wp_viewport *viewport,
+                                              int32_t buffer_width, int32_t buffer_height);
+
 int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskId,
                      uint32_t slot, const native_handle_t *handle, uint32_t width,
                      uint32_t height, uint32_t stride, int32_t format, int fenceFd,
@@ -894,10 +907,19 @@ struct display {
     int32_t resize_width = 0;
     int32_t resize_height = 0;
     bool resize_armed = false;
-    std::atomic<int> card_display_orientation {-1};
     std::atomic<bool> card_resize_pending {false};
     bool resize_quit = false;
     std::thread resize_thread;
+
+    /* Card -> host window size its Android area should take (see
+     * request_card_area). A drag sends many sizes; area_worker sends the
+     * last one once they stop. */
+    std::mutex area_mutex;
+    std::condition_variable area_cond;
+    std::map<uint32_t, std::pair<int32_t, int32_t>> area_wanted;
+    std::chrono::steady_clock::time_point area_deadline;
+    bool area_quit = false;
+    std::thread area_thread;
 
     /* wl-health.cpp's sampler. */
     std::mutex health_mutex;

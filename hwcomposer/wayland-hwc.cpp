@@ -100,6 +100,111 @@ buffer::~buffer() {
         munmap(shm_data, size);
 }
 
+/* The size in Android pixels of the area behind a card window of width x
+ * height (logical), or 0x0 when it fills the display. A window the display's
+ * size, either way round, fills it: the phone's fullscreen cards and their
+ * rotation. */
+static std::pair<int32_t, int32_t>
+card_area_size(const struct display *display, int32_t width, int32_t height)
+{
+    const int32_t dw = display->width, dh = display->height;
+    if (width <= 1 || height <= 1 || dw <= 0 || dh <= 0
+            || (width == dw && height == dh) || (width == dh && height == dw))
+        return {0, 0};
+    /* floor, as hwc_attribute sizes the Android display. */
+    const double s = display->scale;
+    return {static_cast<int32_t>(std::floor(std::min(width, dw) * s)),
+            static_cast<int32_t>(std::floor(std::min(height, dh) * s))};
+}
+
+/* Where a card's content goes: its area starts at the display's origin, so
+ * of a display-sized frame only that corner holds it. Sets the viewport's
+ * source to the corner and stretches it over the window. qtmir ignores the
+ * source, so SurfaceFlinger captures just the area. Returns the destination. */
+std::pair<int32_t, int32_t>
+set_card_viewport(const struct window *window, struct wp_viewport *viewport,
+                  int32_t buffer_width, int32_t buffer_height)
+{
+    const struct display *display = window->conn->dpy;
+    const int32_t ww = window->configured_width, wh = window->configured_height;
+    auto [aw, ah] = window->conn->is_ctl ? std::pair<int32_t, int32_t>{0, 0}
+                                         : card_area_size(display, ww, wh);
+    if (!aw) {
+        wp_viewport_set_source(viewport, wl_fixed_from_int(-1), wl_fixed_from_int(-1),
+                               wl_fixed_from_int(-1), wl_fixed_from_int(-1));
+        /* Android keeps sending frames of the old orientation until its
+         * display rotates too: show them at their own shape, not squeezed.
+         * Cropping would be nicer, but qtmir ignores the source. */
+        int32_t dw = display->width, dh = display->height;
+        if (buffer_width > 1 && buffer_height > 1
+                && (buffer_width > buffer_height) != (dw > dh))
+            std::swap(dw, dh);
+        wp_viewport_set_destination(viewport, dw, dh);
+        return {dw, dh};
+    }
+    /* A source outside the buffer is a fatal protocol error. */
+    if (buffer_width > 0 && buffer_height > 0)
+        wp_viewport_set_source(viewport, wl_fixed_from_int(0), wl_fixed_from_int(0),
+                               wl_fixed_from_int(std::min(aw, buffer_width)),
+                               wl_fixed_from_int(std::min(ah, buffer_height)));
+    wp_viewport_set_destination(viewport, ww, wh);
+    return {ww, wh};
+}
+
+/* Lay the card's apps out at its window's size. Debounced, see area_worker. */
+static void
+request_card_area(struct display *display, struct window *window)
+{
+    if (window->conn->is_ctl || display->task_input == nullptr
+            || window->taskID == "none" || window->taskID == "0")
+        return;
+    std::scoped_lock lock(display->area_mutex);
+    display->area_wanted[std::stoul(window->taskID)] = {window->configured_width,
+                                                        window->configured_height};
+    display->area_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+    display->area_cond.notify_one();
+}
+
+/* Sends each card's latest wanted size once configures stop arriving. The
+ * area size is worked out here, against the display size of the moment. */
+static void
+area_worker(struct display *display)
+{
+    std::map<uint32_t, std::pair<int32_t, int32_t>> sent;
+    std::unique_lock<std::mutex> lock(display->area_mutex);
+    while (!display->area_quit) {
+        if (display->area_wanted.empty()) {
+            display->area_cond.wait(lock);
+            continue;
+        }
+        display->area_cond.wait_until(lock, display->area_deadline);
+        if (display->area_quit)
+            break;
+        if (std::chrono::steady_clock::now() < display->area_deadline)
+            continue;
+        auto wanted = std::move(display->area_wanted);
+        display->area_wanted.clear();
+        lock.unlock();
+        for (const auto &[card, size] : wanted) {
+            const auto area = card_area_size(display, size.first, size.second);
+            auto it = sent.find(card);
+            if (it != sent.end() && it->second == area)
+                continue;
+            auto ret = display->task_input->setTaskSize(card, area.first, area.second);
+            if (!ret.isOk()) {
+                ALOGW("setTaskSize(%u): %s", card, ret.description().c_str());
+            } else if (ret) {
+                sent[card] = area;
+                ALOGI("card %u: area %dx%d for window %dx%d", card, area.first, area.second,
+                      size.first, size.second);
+            } else {
+                sent.erase(card);
+            }
+        }
+        lock.lock();
+    }
+}
+
 /* Attach a task-stream buffer that was stashed while the window could not
  * take it (initial configure not acked yet, or card deactivated). Runs on the
  * wayland thread. */
@@ -118,7 +223,8 @@ attach_pending_stream_buffer(struct window *window)
         layer.attach_buffer(pending);
         layer.damage_surface(0, 0, INT32_MAX, INT32_MAX);
         if (layer.viewport)
-            wp_viewport_set_destination(layer.viewport, display->width, display->height);
+            set_card_viewport(window, layer.viewport, pending->metadata.width,
+                              pending->metadata.height);
         wl_surface_commit(layer.surface);
         wl_display_flush(window->conn->display);
     }
@@ -132,9 +238,16 @@ xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
 
     xdg_surface_ack_configure(surface, serial);
     /* The present loop does not commit task cards, and a new window
-     * geometry only applies with a commit of this surface. */
-    if (window->configured && !window->conn->is_ctl)
+     * geometry only applies with a commit of this surface. The first one
+     * too: the root starts at the display's size, and qtmir scales a window
+     * whose root differs from its size. */
+    if (!window->conn->is_ctl) {
+        if (window->dedicated_background_surface && window->viewport
+                && window->configured_width > 0)
+            wp_viewport_set_destination(window->viewport, window->configured_width,
+                                        window->configured_height);
         wl_surface_commit(window->surface);
+    }
 
     window->configured = true;
 
@@ -225,10 +338,12 @@ init_input_devices(struct display *display)
  * display::resize_mutex. 0 pushes it as soon as the worker can run. */
 static constexpr int32_t kResizeSettleDefaultMs = 250;
 
+/* A rotation turns the display in one configure, so it skips the grace: a
+ * drag almost never flips portrait and landscape. */
 static void
-arm_resize_settle(struct display *display)
+arm_resize_settle(struct display *display, bool turned = false)
 {
-    auto settle = std::chrono::milliseconds(std::max(0, property_get_int32(
+    auto settle = std::chrono::milliseconds(turned ? 0 : std::max(0, property_get_int32(
         "persist.waydroid.resize_settle_ms", kResizeSettleDefaultMs)));
     std::scoped_lock lock(display->resize_mutex);
     /* The size the caller just wrote. The worker hotplugs only if it still
@@ -438,12 +553,12 @@ static bool accept_card_geometry(struct window *window, int32_t width, int32_t h
 {
     if (window->conn->is_ctl) return true;
     auto *display = window->conn->dpy;
-    int orientation = display->card_display_orientation.load();
-    if (orientation < 0) {
-        orientation = display->width > display->height;
-        display->card_display_orientation.store(orientation);
-    }
-    if ((width > height) == orientation && !display->card_resize_pending.load())
+    /* A card larger than the display grows it (a phone's fullscreen card, a
+     * rotated or maximized one); one that fits gets an area of its size
+     * instead, whatever its shape: shrinking the display would clip the
+     * areas of the other windows. */
+    if (!display->card_resize_pending.load()
+            && width <= display->width && height <= display->height)
         return false;
     return true;
 }
@@ -560,6 +675,12 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
     if (was_hidden && !hidden && window->configured)
         attach_pending_stream_buffer(window);
 
+    if (width > 1 && height > 1) {
+        window->configured_width = width;
+        window->configured_height = height;
+        request_card_area(display, window);
+    }
+
     if (width <= 1 || height <= 1) {
 		/* Compositor is deferring to us */
         /* or invalid during calibration */
@@ -575,6 +696,12 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
         return;
     if (!accept_card_geometry(window, width, height))
         return;
+    /* Growing, not rotating: keep what the display already has beyond it. */
+    if (!window->conn->is_ctl && display->width && display->height
+            && (width > height) == (display->width > display->height)) {
+        width = std::max(width, display->width);
+        height = std::max(height, display->height);
+    }
 
     display->req_width = width;
     display->req_height = height;
@@ -605,7 +732,8 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
                   window->appID.c_str(), window->taskID.c_str(), width, height,
                   old_width, old_height, display->width, display->height);
             if (!window->conn->is_ctl) display->card_resize_pending.store(true);
-            arm_resize_settle(display);
+            arm_resize_settle(display, (display->width > display->height)
+                                       != (old_width > old_height));
         }
     }
 }
@@ -1120,7 +1248,13 @@ window::create(struct wl_conn *conn, bool use_subsurfaces, std::string appID, st
     wl_surface_attach(window->surface, window->bg_buffer, 0, 0);
     wl_surface_damage(window->surface, 0, 0, INT32_MAX, INT32_MAX);
     wp_viewport_set_source(window->viewport, wl_fixed_from_int(0), wl_fixed_from_int(0), wl_fixed_from_int(1), wl_fixed_from_int(1));
-    wp_viewport_set_destination(window->viewport, display->width, display->height);
+    /* The configure handler may already have sized a card's root; this
+     * commit must not undo that, qtmir scales the window by the root. */
+    if (!conn->is_ctl && window->configured_width > 1)
+        wp_viewport_set_destination(window->viewport, window->configured_width,
+                                    window->configured_height);
+    else
+        wp_viewport_set_destination(window->viewport, display->width, display->height);
     wl_surface_commit(window->surface);
 
     return window;
@@ -1539,9 +1673,13 @@ resize_worker(struct display *display)
         lock.unlock();
         /* A configure that landed after the deadline re-arms; leave it to it. */
         if (settled) {
-            display->card_display_orientation.store(display->width > display->height);
             display->card_resize_pending.store(false);
             do_hotplug(display);
+            /* Whether a card fills the display depends on the display. */
+            std::scoped_lock wlock(display->windowsMutex);
+            for (auto &[key, w] : display->windows)
+                if (w->configured_width > 1)
+                    request_card_area(display, w.get());
         }
         lock.lock();
     }
@@ -1766,7 +1904,8 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
         layer.attach_buffer(sb.buf);
         layer.damage_surface(0, 0, INT32_MAX, INT32_MAX);
         if (layer.viewport)
-            wp_viewport_set_destination(layer.viewport, display->width, display->height);
+            set_card_viewport(w, layer.viewport, sb.buf->metadata.width,
+                              sb.buf->metadata.height);
         wl_surface_commit(layer.surface);
         wl_display_flush(conn->display);
         conn->health_stream_posts++;
@@ -4237,6 +4376,7 @@ create_display(const char *gralloc)
         display->task_input = ::vendor::waydroid::task::V1_1::IWaydroidTask::castFrom(display->task);
     display->deactivate_thread = std::thread(deactivate_worker, display);
     display->resize_thread = std::thread(resize_worker, display);
+    display->area_thread = std::thread(area_worker, display);
     start_wl_health(display);
     display->conn_worker_thread = std::thread(conn_worker, display);
     return display;
@@ -4269,6 +4409,15 @@ destroy_display(struct display *display)
             display->resize_cond.notify_one();
         }
         display->resize_thread.join();
+    }
+
+    if (display->area_thread.joinable()) {
+        {
+            std::scoped_lock lock(display->area_mutex);
+            display->area_quit = true;
+            display->area_cond.notify_one();
+        }
+        display->area_thread.join();
     }
 
     if (display->conn_worker_thread.joinable()) {

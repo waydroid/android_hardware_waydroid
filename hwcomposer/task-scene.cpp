@@ -344,12 +344,14 @@ struct scene_worker {
                 stream.attached_slot = UINT32_MAX;
             }
         }
+        std::pair<int32_t, int32_t> dest{display->width, display->height};
         if (content.viewport)
-            wp_viewport_set_destination(content.viewport, display->width, display->height);
+            dest = set_card_viewport(w, content.viewport, 1, 1);
         wl_surface_commit(content.surface);
 
-        const double fx = static_cast<double>(display->width) / job.width;
-        const double fy = static_cast<double>(display->height) / job.height;
+        /* The scene spans the card's area, shown at the window's size. */
+        const double fx = static_cast<double>(dest.first) / job.width;
+        const double fy = static_cast<double>(dest.second) / job.height;
 
         std::vector<window::scene_layer> next;
         next.reserve(job.layers.size());

@@ -211,7 +211,6 @@ namespace {
             pdev->display->task_cards.clear();
             pdev->display->card_focus_tasks.clear();
             pdev->display->card_resize_pending.store(false);
-            pdev->display->card_display_orientation.store(-1);
         }
     }
 
