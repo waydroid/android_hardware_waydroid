@@ -25,6 +25,7 @@
 
 #include "gralloc_handler.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 
@@ -170,7 +171,8 @@ namespace {
 }
 std::unique_ptr<buffer> create_dmabuf_wl_buffer(wl_conn *conn, const buffer_metadata& metadata,
                                                                 int prime_fd, int drm_format, int byte_stride,
-                                                                int offset, uint64_t modifier, buffer_handle_t handle)
+                                                                int offset, uint64_t modifier, buffer_handle_t handle,
+                                                                const wl_buffer_listener *listener, void *listener_data)
 {
     assert(prime_fd >= 0);
 
@@ -185,13 +187,25 @@ std::unique_ptr<buffer> create_dmabuf_wl_buffer(wl_conn *conn, const buffer_meta
     }
     assert(drm_format >= 0);
 
+    /* A host that lists a format only with the implicit modifier (virgl, some
+     * Mir 2 setups) rejects an explicit LINEAR with a fatal protocol error. */
+    if (modifier == DRM_FORMAT_MOD_LINEAR) {
+        const auto it = conn->modifiers.find(drm_format);
+        if (it == conn->modifiers.end() ||
+            std::find(it->second.begin(), it->second.end(), DRM_FORMAT_MOD_LINEAR) == it->second.end())
+            modifier = DRM_FORMAT_MOD_INVALID;
+    }
+
     zwp_linux_buffer_params_v1 *params = zwp_linux_dmabuf_v1_create_params(conn->dmabuf);
     zwp_linux_buffer_params_v1_add(params, prime_fd, 0, offset, byte_stride, modifier >> 32, modifier & 0xffffffff);
     zwp_linux_buffer_params_v1_add_listener(params, &params_listener, nullptr);
 
     buf->wl_buffer = zwp_linux_buffer_params_v1_create_immed(params, buf->metadata.width, buf->metadata.height, drm_format, 0);
     zwp_linux_buffer_params_v1_destroy(params);
-    wl_buffer_add_listener(buf->wl_buffer, &buffer_listener, nullptr);
+    if (listener)
+        wl_buffer_add_listener(buf->wl_buffer, listener, listener_data);
+    else
+        wl_buffer_add_listener(buf->wl_buffer, &buffer_listener, nullptr);
 
     return buf;
 }
@@ -352,6 +366,32 @@ void update_shm_buffer_default(display *, buffer *buffer) {
         android::GraphicBufferMapper::get().unlock(buffer->handle);
     }
 }
+}
+
+std::unique_ptr<buffer> create_task_wl_buffer(wl_conn *conn, GrallocType gtype, const buffer_metadata& metadata,
+                                              buffer_handle_t handle, const wl_buffer_listener *listener,
+                                              void *listener_data) {
+    switch (gtype) {
+        case GrallocType::GRALLOC_ANDROID:
+            return create_android_wl_buffer(conn, metadata, handle, listener, listener_data);
+        case GrallocType::GRALLOC_GBM: {
+            if (!conn->dmabuf)
+                return nullptr;
+            auto *h = reinterpret_cast<const gralloc_handle_t *>(handle);
+            return create_dmabuf_wl_buffer(conn, metadata, h->prime_fd, -1, h->stride, 0, h->modifier,
+                                           handle, listener, listener_data);
+        }
+        case GrallocType::GRALLOC_CROS: {
+            if (!conn->dmabuf)
+                return nullptr;
+            auto *h = reinterpret_cast<const cros_gralloc_handle *>(handle);
+            return create_dmabuf_wl_buffer(conn, metadata, h->fds[0], h->format, h->strides[0], h->offsets[0],
+                                           h->format_modifier, handle, listener, listener_data);
+        }
+        default:
+            /* SHM would need a CPU copy of every frame. */
+            return nullptr;
+    }
 }
 
 gralloc_handler::get_buffer_metadata_func gralloc_handler::select_get_buffer_metadata_impl(GrallocType gralloc_type) {

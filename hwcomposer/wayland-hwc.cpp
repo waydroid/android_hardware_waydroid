@@ -1907,8 +1907,8 @@ int post_task_buffer(struct waydroid_hwc_composer_device_1 *pdev, uint32_t taskI
     if (sb.busy)
         return -EBUSY;
     if (!sb.buf) {
-        auto buf = create_android_wl_buffer(conn, md, handle,
-                                            &task_stream_buffer_listener, conn);
+        auto buf = create_task_wl_buffer(conn, display->gtype, md, handle,
+                                         &task_stream_buffer_listener, conn);
         if (!buf)
             return -EINVAL;
         /* The handle belongs to the transport; libwayland already dup'ed the

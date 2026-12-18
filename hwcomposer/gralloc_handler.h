@@ -33,10 +33,16 @@
 std::unique_ptr<buffer> create_shm_wl_buffer(wl_conn *conn, const buffer_metadata& metadata, buffer_handle_t handle);
 std::unique_ptr<buffer> create_dmabuf_wl_buffer(wl_conn *conn, const buffer_metadata& metadata,
                                                                 int prime_fd, int format, int byte_stride,
-                                                                int offset, uint64_t modifier, buffer_handle_t handle);
+                                                                int offset, uint64_t modifier, buffer_handle_t handle,
+                                                                const wl_buffer_listener *listener = nullptr, void *listener_data = nullptr);
 std::unique_ptr<buffer> create_android_wl_buffer(wl_conn *conn, const buffer_metadata& metadata, buffer_handle_t target,
                                                  const wl_buffer_listener *listener = nullptr, void *listener_data = nullptr);
 
+
+/* Imports a task-stream buffer by gralloc type; nullptr if this host cannot take it. */
+std::unique_ptr<buffer> create_task_wl_buffer(wl_conn *conn, GrallocType gtype, const buffer_metadata& metadata,
+                                              buffer_handle_t handle, const wl_buffer_listener *listener,
+                                              void *listener_data);
 
 class gralloc_handler {
     using get_buffer_metadata_func = buffer_metadata (*)(display *display, hwc_layer_1_t *layer, size_t pos);
