@@ -68,6 +68,10 @@
 #define PLAYBACK_PERIOD_COUNT 4
 #define PLAYBACK_PERIOD_START_THRESHOLD 2
 #define PLAYBACK_CODEC_SAMPLING_RATE 48000
+#define PLAYBACK_WRITE_TIMEOUT_MS 1000
+#define CAPTURE_READ_TIMEOUT_MS 1000
+#define PCM_OPERATION_TIMEOUT_MS 1500
+#define PCM_WORKER_EXIT_WAIT_MS 500
 #define MIN_WRITE_SLEEP_US      2000
 
 struct alsa_audio_device {
@@ -111,12 +115,14 @@ struct pcm_config {
     int avail_min;
 };
 
+struct pcm_worker;
+
 struct alsa_stream_in {
     struct audio_stream_in stream;
 
     pthread_mutex_t lock;   /* see note below on mutex acquisition order */
     struct pcm_config config;
-    snd_pcm_t *pcm;
+    struct pcm_worker *worker;
     bool unavailable;
     bool standby;
     struct alsa_audio_device *dev;
@@ -129,7 +135,7 @@ struct alsa_stream_out {
 
     pthread_mutex_t lock;   /* see note below on mutex acquisition order */
     struct pcm_config config;
-    snd_pcm_t *pcm;
+    struct pcm_worker *worker;
     bool unavailable;
     int standby;
     struct alsa_audio_device *dev;
@@ -153,32 +159,128 @@ static void select_devices(struct alsa_audio_device *adev)
     ALOGV("hp=%c speaker=%c headset-mic=%c", headphones_on ? 'y' : 'n', speaker_on ? 'y' : 'n', headset_mic_on ? 'y' : 'n');
 }
 
-/* must be called with hw device and output stream mutexes locked */
-static int start_output_stream(struct alsa_stream_out *out)
+static int64_t monotonic_ms(void)
 {
-    struct alsa_audio_device *adev = out->dev;
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void monotonic_deadline_ms(struct timespec *ts, int timeout_ms)
+{
+    clock_gettime(CLOCK_MONOTONIC, ts);
+    ts->tv_sec += timeout_ms / 1000;
+    ts->tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+    if (ts->tv_nsec >= 1000000000L) {
+        ts->tv_sec++;
+        ts->tv_nsec -= 1000000000L;
+    }
+}
+
+/*
+ * The ALSA pulse plugin performs a number of synchronous round-trips to the
+ * host audio server (open/prepare/start/prepare-on-xrun/close).  When the host
+ * server stops answering those calls block indefinitely inside libasound.
+ *
+ * A persistent per-stream worker owns the snd_pcm_t and performs every ALSA
+ * call on it.  AudioFlinger threads only wait for a bounded time; if a call
+ * does not complete, the stream abandons that worker (which keeps ownership of
+ * the PCM and closes it once the host answers).  A new stream generation is
+ * only started after the abandoned worker has exited, so a blocked call can
+ * never race with fresh PCM use or hold AudioFlinger locks indefinitely.
+ */
+
+enum pcm_worker_op {
+    PCM_WORKER_WRITE = 1,
+    PCM_WORKER_READ = 2,
+};
+
+struct pcm_worker {
+    pthread_mutex_t lock;
+    pthread_cond_t cond;
+    int refs;
+
+    bool exited;
+    bool cancel;
+    bool abandoned;
+
+    bool req_pending;
+    bool req_active;
+    bool req_done;
+    int req_op;
+    uint8_t *req_buf;
+    size_t req_bytes;
+    ssize_t req_ret;
+
+    bool capture;
+    unsigned int channels;
+    unsigned int rate;
+    unsigned int period_count;
+    snd_pcm_format_t format;
+    size_t frame_size;
+};
+
+static void pcm_worker_unref(struct pcm_worker *w)
+{
+    bool destroy = false;
+
+    pthread_mutex_lock(&w->lock);
+    if (--w->refs == 0)
+        destroy = true;
+    pthread_mutex_unlock(&w->lock);
+
+    if (destroy) {
+        pthread_cond_destroy(&w->cond);
+        pthread_mutex_destroy(&w->lock);
+        free(w);
+    }
+}
+
+static void pcm_worker_cancel(struct pcm_worker *w)
+{
+    if (!w)
+        return;
+    pthread_mutex_lock(&w->lock);
+    w->cancel = true;
+    pthread_cond_broadcast(&w->cond);
+    pthread_mutex_unlock(&w->lock);
+}
+
+static bool pcm_worker_canceled(struct pcm_worker *w)
+{
+    bool canceled;
+
+    pthread_mutex_lock(&w->lock);
+    canceled = w->cancel;
+    pthread_mutex_unlock(&w->lock);
+    return canceled;
+}
+
+static int pcm_worker_open(struct pcm_worker *w, snd_pcm_t **out_pcm)
+{
+    snd_pcm_t *pcm = NULL;
     snd_pcm_hw_params_t *hwparams;
+    snd_pcm_stream_t stream = w->capture ? SND_PCM_STREAM_CAPTURE
+                                         : SND_PCM_STREAM_PLAYBACK;
+    unsigned int pcm_retry_count = PCM_OPEN_RETRIES;
+    unsigned int rate = w->rate;
     int ret;
 
-    /* default to low power: will be corrected in out_write if necessary before first write to
-     * tinyalsa.
-     */
-    out->write_threshold = PLAYBACK_PERIOD_COUNT * PLAYBACK_PERIOD_SIZE;
-    out->config.start_threshold = PLAYBACK_PERIOD_START_THRESHOLD * PLAYBACK_PERIOD_SIZE;
-    out->config.avail_min = PLAYBACK_PERIOD_SIZE;
-    out->unavailable = true;
-    unsigned int pcm_retry_count = PCM_OPEN_RETRIES;
- 
-    while (1) {
-        ret = snd_pcm_open(&out->pcm, "pulse", SND_PCM_STREAM_PLAYBACK, 0);
+    for (;;) {
+        if (pcm_worker_canceled(w))
+            return -ECANCELED;
+        ret = snd_pcm_open(&pcm, "pulse", stream, 0);
         if (ret < 0) {
-            if (out->pcm != NULL) {
-                snd_pcm_close(out->pcm);
-                out->pcm = NULL;
+            if (pcm != NULL) {
+                snd_pcm_close(pcm);
+                pcm = NULL;
             }
             if (--pcm_retry_count == 0) {
-                ALOGE("Failed to open pcm_out after %d tries", PCM_OPEN_RETRIES);
-                adev->active_output = NULL;
+                if (w->capture)
+                    ALOGE("Failed to open pcm_in after %d tries", PCM_OPEN_RETRIES);
+                else
+                    ALOGE("Failed to open pcm_out after %d tries", PCM_OPEN_RETRIES);
                 return -ENODEV;
             }
             usleep(PCM_OPEN_WAIT_TIME_MS * 1000);
@@ -188,71 +290,440 @@ static int start_output_stream(struct alsa_stream_out *out)
     }
 
     snd_pcm_hw_params_alloca(&hwparams);
-    if (snd_pcm_hw_params_any(out->pcm, hwparams) < 0) {
+    if ((ret = snd_pcm_hw_params_any(pcm, hwparams)) < 0) {
         ALOGE("Can not configure this PCM device.");
-        adev->active_output = NULL;
-        return -ENODEV;
+        goto fail;
     }
-
-    if (snd_pcm_hw_params_set_access(out->pcm, hwparams, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) {
-        ALOGE("Error setting access.\n");
-        adev->active_output = NULL;
-  	    return -ENODEV;
+    if ((ret = snd_pcm_hw_params_set_access(pcm, hwparams,
+                                            SND_PCM_ACCESS_RW_INTERLEAVED)) < 0) {
+        ALOGE("Error setting access.");
+        goto fail;
     }
-
-    if (snd_pcm_hw_params_set_format(out->pcm, hwparams, out->config.format) < 0) {
-        ALOGE("Error setting format.\n");
-        adev->active_output = NULL;
-  	    return -ENODEV;
+    if ((ret = snd_pcm_hw_params_set_format(pcm, hwparams, w->format)) < 0) {
+        ALOGE("Error setting format.");
+        goto fail;
     }
-
-    if (snd_pcm_hw_params_set_rate_near(out->pcm, hwparams, &out->config.rate, 0) < 0) {
-        ALOGE("Error setting rate.\n");
-        adev->active_output = NULL;
-  	    return -ENODEV;
+    if ((ret = snd_pcm_hw_params_set_rate_near(pcm, hwparams, &rate, 0)) < 0) {
+        ALOGE("Error setting rate.");
+        goto fail;
     }
-
-    if (snd_pcm_hw_params_set_channels(out->pcm, hwparams, out->config.channels) < 0) {
-        ALOGE("Error setting channels.\n");
-        adev->active_output = NULL;
-  	    return -ENODEV;
+    if ((ret = snd_pcm_hw_params_set_channels(pcm, hwparams, w->channels)) < 0) {
+        ALOGE("Error setting channels.");
+        goto fail;
     }
+    if (!w->capture) {
+        snd_pcm_uframes_t num_frames = ((PLAYBACK_PERIOD_SIZE + 15) / 16) * 16;
 
-    if (snd_pcm_hw_params_set_periods(out->pcm, hwparams, out->config.period_count, 0) < 0) {
-        ALOGE("Error setting periods.\n");
-        adev->active_output = NULL;
-  	    return -ENODEV;
+        if ((ret = snd_pcm_hw_params_set_periods(pcm, hwparams,
+                                                 w->period_count, 0)) < 0) {
+            ALOGE("Error setting periods.");
+            goto fail;
+        }
+        if ((ret = snd_pcm_hw_params_set_buffer_size(pcm, hwparams,
+                                                     num_frames)) < 0) {
+            ALOGE("Error setting buffer size.");
+            goto fail;
+        }
     }
-
-    snd_pcm_uframes_t num_frames = out_get_buffer_size((struct audio_stream *)out) /
-                                   audio_stream_out_frame_size((struct audio_stream_out *)out);
-    if (snd_pcm_hw_params_set_buffer_size(out->pcm, hwparams, num_frames) < 0) {
-        ALOGE("Error setting buffer size.\n");
-        adev->active_output = NULL;
-  	    return -ENODEV;
-    }
-
-    if (snd_pcm_hw_params(out->pcm, hwparams) < 0) {
+    if ((ret = snd_pcm_hw_params(pcm, hwparams)) < 0) {
         ALOGE("Error setting HW params.");
-        adev->active_output = NULL;
-        return -ENODEV;
+        goto fail;
+    }
+    if ((ret = snd_pcm_prepare(pcm)) < 0) {
+        ALOGE("Can not prepare this PCM device.");
+        goto fail;
+    }
+    if (snd_pcm_state(pcm) != SND_PCM_STATE_PREPARED) {
+        ALOGE("cannot open %s driver", w->capture ? "pcm_in" : "pcm_out");
+        ret = -ENODEV;
+        goto fail;
+    }
+    if ((ret = snd_pcm_nonblock(pcm, 1)) < 0) {
+        ALOGE("Cannot set %s to non-blocking mode",
+              w->capture ? "pcm_in" : "pcm_out");
+        goto fail;
     }
 
-    if (snd_pcm_prepare(out->pcm) < 0) {
-       ALOGE("Can not prepare this PCM device.");
-        adev->active_output = NULL;
-        return -ENODEV;
+    *out_pcm = pcm;
+    return 0;
+
+fail:
+    if (pcm)
+        snd_pcm_close(pcm);
+    return ret < 0 ? ret : -ENODEV;
+}
+
+static ssize_t pcm_worker_write(struct pcm_worker *w, snd_pcm_t *pcm,
+                                const uint8_t *buffer, size_t bytes)
+{
+    size_t frame_size = w->frame_size;
+    size_t out_frames = bytes / frame_size;
+    size_t bytes_written = 0;
+    int64_t deadline_ms = monotonic_ms() + PLAYBACK_WRITE_TIMEOUT_MS;
+    int ret = 0;
+
+    while (out_frames > 0) {
+        snd_pcm_sframes_t written;
+
+        if (pcm_worker_canceled(w))
+            return -ECANCELED;
+
+        written = snd_pcm_writei(pcm, buffer + bytes_written, out_frames);
+        if (written > 0) {
+            bytes_written += (size_t)written * frame_size;
+            out_frames -= (size_t)written;
+            deadline_ms = monotonic_ms() + PLAYBACK_WRITE_TIMEOUT_MS;
+            continue;
+        }
+        if (written == -EPIPE) {
+            int64_t remaining = deadline_ms - monotonic_ms();
+
+            if (remaining <= 0) {
+                ret = -ETIMEDOUT;
+                break;
+            }
+            if (snd_pcm_prepare(pcm) < 0) {
+                ret = -EIO;
+                break;
+            }
+            continue;
+        }
+        if (written == -EAGAIN) {
+            int64_t remaining = deadline_ms - monotonic_ms();
+            int wait_ret;
+
+            if (remaining > 0) {
+                wait_ret = snd_pcm_wait(pcm, (int)remaining);
+                if (wait_ret > 0)
+                    continue;
+                if (wait_ret == -EPIPE) {
+                    if (snd_pcm_prepare(pcm) < 0) {
+                        ret = -EIO;
+                        break;
+                    }
+                    continue;
+                }
+                if (wait_ret < 0) {
+                    ret = wait_ret;
+                    break;
+                }
+            }
+            ALOGE("out_write timed out after writing %zu of %zu frames",
+                  bytes_written / frame_size, bytes / frame_size);
+            ret = -ETIMEDOUT;
+            break;
+        }
+        ret = written < 0 ? (int)written : -EIO;
+        break;
     }
 
-    if (snd_pcm_state(out->pcm) != SND_PCM_STATE_PREPARED) {
-        ALOGE("cannot open pcm_out driver");
-        snd_pcm_close(out->pcm);
-        adev->active_output = NULL;
-        return -ENODEV;
+    if (bytes_written > 0)
+        return (ssize_t)bytes_written;
+    if (ret < 0)
+        return ret;
+    return (ssize_t)bytes;
+}
+
+static ssize_t pcm_worker_read(struct pcm_worker *w, snd_pcm_t *pcm,
+                               uint8_t *buffer, size_t bytes)
+{
+    size_t frame_size = w->frame_size;
+    size_t total_frames = bytes / frame_size;
+    size_t done_frames = 0;
+    int64_t deadline_ms = monotonic_ms() + CAPTURE_READ_TIMEOUT_MS;
+    int ret = 0;
+
+    memset(buffer, 0, bytes);
+    while (done_frames < total_frames) {
+        snd_pcm_sframes_t got;
+
+        if (pcm_worker_canceled(w))
+            return -ECANCELED;
+
+        got = snd_pcm_readi(pcm, buffer + done_frames * frame_size,
+                            total_frames - done_frames);
+        if (got > 0) {
+            done_frames += (size_t)got;
+            deadline_ms = monotonic_ms() + CAPTURE_READ_TIMEOUT_MS;
+            continue;
+        }
+        if (got == -EPIPE) {
+            int64_t remaining = deadline_ms - monotonic_ms();
+
+            if (remaining <= 0) {
+                ret = -ETIMEDOUT;
+                break;
+            }
+            if (snd_pcm_prepare(pcm) < 0) {
+                ret = -EIO;
+                break;
+            }
+            continue;
+        }
+        if (got == -EAGAIN) {
+            int64_t remaining = deadline_ms - monotonic_ms();
+            int wait_ret;
+
+            if (remaining > 0) {
+                wait_ret = snd_pcm_wait(pcm, (int)remaining);
+                if (wait_ret > 0)
+                    continue;
+                if (wait_ret == -EPIPE) {
+                    if (snd_pcm_prepare(pcm) < 0) {
+                        ret = -EIO;
+                        break;
+                    }
+                    continue;
+                }
+                if (wait_ret < 0) {
+                    ret = wait_ret;
+                    break;
+                }
+            }
+            ALOGE("in_read timed out after capturing %zu of %zu frames",
+                  done_frames, total_frames);
+            ret = -ETIMEDOUT;
+            break;
+        }
+        ret = got < 0 ? (int)got : -EIO;
+        break;
+    }
+
+    if (ret == -ETIMEDOUT)
+        return (ssize_t)bytes; /* deliver silence/partial data, not a stall */
+    if (ret < 0)
+        return ret;
+    return (ssize_t)bytes;
+}
+
+static void *pcm_worker_thread(void *arg)
+{
+    struct pcm_worker *w = arg;
+    snd_pcm_t *pcm = NULL;
+
+    for (;;) {
+        int op;
+        uint8_t *buf;
+        size_t bytes;
+        bool skip;
+        ssize_t ret = -ECANCELED;
+
+        pthread_mutex_lock(&w->lock);
+        while (!w->req_pending && !w->cancel)
+            pthread_cond_wait(&w->cond, &w->lock);
+        if (!w->req_pending) {
+            pthread_mutex_unlock(&w->lock);
+            break;
+        }
+        op = w->req_op;
+        buf = w->req_buf;
+        bytes = w->req_bytes;
+        w->req_pending = false;
+        w->req_active = true;
+        w->req_buf = NULL;
+        skip = w->cancel;
+        pthread_mutex_unlock(&w->lock);
+
+        if (!skip) {
+            if (!pcm) {
+                ssize_t open_ret = pcm_worker_open(w, &pcm);
+                if (open_ret < 0) {
+                    ret = open_ret;
+                    pcm = NULL;
+                }
+            }
+            if (pcm) {
+                if (op == PCM_WORKER_WRITE)
+                    ret = pcm_worker_write(w, pcm, buf, bytes);
+                else
+                    ret = pcm_worker_read(w, pcm, buf, bytes);
+            }
+        }
+
+        pthread_mutex_lock(&w->lock);
+        w->req_active = false;
+        if (w->cancel) {
+            w->req_ret = -ECANCELED;
+            w->req_done = true;
+            pthread_cond_broadcast(&w->cond);
+            pthread_mutex_unlock(&w->lock);
+            free(buf);
+            break;
+        }
+        w->req_ret = ret;
+        w->req_done = true;
+        pthread_cond_broadcast(&w->cond);
+        pthread_mutex_unlock(&w->lock);
+        /* Main owns buf after req_done is signalled. */
+    }
+
+    if (pcm)
+        snd_pcm_close(pcm);
+
+    pthread_mutex_lock(&w->lock);
+    w->exited = true;
+    pthread_cond_broadcast(&w->cond);
+    pthread_mutex_unlock(&w->lock);
+    pcm_worker_unref(w);
+    return NULL;
+}
+
+static struct pcm_worker *pcm_worker_create(bool capture,
+                                            const struct pcm_config *config)
+{
+    struct pcm_worker *w;
+    pthread_condattr_t cattr;
+    pthread_attr_t attr;
+    pthread_t tid;
+    int width;
+
+    w = calloc(1, sizeof(*w));
+    if (!w)
+        return NULL;
+
+    width = snd_pcm_format_physical_width(config->format);
+    if (width <= 0 || config->channels == 0) {
+        free(w);
+        return NULL;
+    }
+
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_condattr_init(&cattr);
+    pthread_condattr_setclock(&cattr, CLOCK_MONOTONIC);
+    pthread_cond_init(&w->cond, &cattr);
+    pthread_condattr_destroy(&cattr);
+
+    w->refs = 1; /* stream reference */
+    w->capture = capture;
+    w->channels = config->channels;
+    w->rate = config->rate;
+    w->period_count = config->period_count;
+    w->format = config->format;
+    w->frame_size = (size_t)width * config->channels / 8;
+
+    pthread_mutex_lock(&w->lock);
+    w->refs++; /* worker thread reference */
+    pthread_mutex_unlock(&w->lock);
+
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, pcm_worker_thread, w) != 0) {
+        pthread_attr_destroy(&attr);
+        pthread_mutex_lock(&w->lock);
+        w->refs--;
+        pthread_mutex_unlock(&w->lock);
+        pcm_worker_unref(w);
+        return NULL;
+    }
+    pthread_attr_destroy(&attr);
+    return w;
+}
+
+static ssize_t pcm_worker_request(struct pcm_worker *w, int op,
+                                  uint8_t *buf, size_t bytes,
+                                  bool *abandoned)
+{
+    struct timespec deadline;
+    ssize_t ret;
+    int rc;
+
+    *abandoned = false;
+
+    pthread_mutex_lock(&w->lock);
+    if (w->cancel || w->exited || w->req_pending || w->req_active) {
+        pthread_mutex_unlock(&w->lock);
+        return -ECANCELED;
+    }
+
+    w->req_op = op;
+    w->req_buf = buf;
+    w->req_bytes = bytes;
+    w->req_done = false;
+    w->req_pending = true;
+    pthread_cond_broadcast(&w->cond);
+
+    monotonic_deadline_ms(&deadline, PCM_OPERATION_TIMEOUT_MS);
+    while (!w->req_done && !w->exited) {
+        rc = pthread_cond_timedwait(&w->cond, &w->lock, &deadline);
+        if (rc == ETIMEDOUT) {
+            if (!w->req_done && !w->exited) {
+                /* Worker keeps ownership of buf and frees it on exit. */
+                w->cancel = true;
+                w->abandoned = true;
+                *abandoned = true;
+                pthread_cond_broadcast(&w->cond);
+                pthread_mutex_unlock(&w->lock);
+                return -ETIMEDOUT;
+            }
+            break;
+        }
+    }
+
+    if (w->req_done) {
+        ret = w->req_ret;
+        pthread_mutex_unlock(&w->lock);
+        return ret;
+    }
+    pthread_mutex_unlock(&w->lock);
+    return -ECANCELED;
+}
+
+/* Reap a finished worker, or briefly wait for a normal standby close. */
+static bool pcm_worker_reap(struct pcm_worker **slot, int wait_ms)
+{
+    struct pcm_worker *w = *slot;
+    bool exited;
+
+    if (!w)
+        return true;
+
+    pthread_mutex_lock(&w->lock);
+    if (!w->exited && wait_ms > 0 && w->cancel && !w->abandoned) {
+        struct timespec deadline;
+
+        monotonic_deadline_ms(&deadline, wait_ms);
+        while (!w->exited) {
+            if (pthread_cond_timedwait(&w->cond, &w->lock, &deadline) ==
+                    ETIMEDOUT) {
+                if (!w->exited)
+                    w->abandoned = true;
+                break;
+            }
+        }
+    }
+    exited = w->exited;
+    pthread_mutex_unlock(&w->lock);
+
+    if (exited) {
+        *slot = NULL;
+        pcm_worker_unref(w);
+        return true;
+    }
+    return false;
+}
+
+/* must be called with hw device and output stream mutexes locked */
+static int start_output_stream(struct alsa_stream_out *out)
+{
+    /* These values are retained for parity with the original HAL setup. */
+    out->write_threshold = PLAYBACK_PERIOD_COUNT * PLAYBACK_PERIOD_SIZE;
+    out->config.start_threshold =
+            PLAYBACK_PERIOD_START_THRESHOLD * PLAYBACK_PERIOD_SIZE;
+    out->config.avail_min = PLAYBACK_PERIOD_SIZE;
+
+    if (out->worker && !pcm_worker_reap(&out->worker,
+                                        PCM_WORKER_EXIT_WAIT_MS)) {
+        return -EBUSY;
+    }
+    out->worker = pcm_worker_create(false, &out->config);
+    if (!out->worker) {
+        ALOGE("Failed to create output worker");
+        return -ENOMEM;
     }
 
     out->unavailable = false;
-    adev->active_output = out;
+    out->standby = 0;
+    out->dev->active_output = out;
     return 0;
 }
 
@@ -396,10 +867,10 @@ static int do_output_standby(struct alsa_stream_out *out)
     struct alsa_audio_device *adev = out->dev;
 
     if (!out->standby) {
-        snd_pcm_close(out->pcm);
-        out->pcm = NULL;
         adev->active_output = NULL;
         out->standby = 1;
+        if (out->worker)
+            pcm_worker_cancel(out->worker);
     }
     return 0;
 }
@@ -476,11 +947,15 @@ static int out_set_volume(struct audio_stream_out *stream, float left,
 static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
         size_t bytes)
 {
-    int ret;
+    int ret = 0;
     struct alsa_stream_out *out = (struct alsa_stream_out *)stream;
     struct alsa_audio_device *adev = out->dev;
     size_t frame_size = audio_stream_out_frame_size(stream);
-    size_t out_frames = bytes / frame_size;
+    uint8_t *copy = NULL;
+    bool abandoned = false;
+
+    if (bytes == 0)
+        return 0;
 
     /* acquiring hw device mutex systematically is useful if a low priority thread is waiting
      * on the output stream mutex - e.g. executing select_mode() while holding the hw device
@@ -494,21 +969,44 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
             pthread_mutex_unlock(&adev->lock);
             goto exit;
         }
-        out->standby = 0;
     }
 
     pthread_mutex_unlock(&adev->lock);
 
-    ret = snd_pcm_writei(out->pcm, buffer, out_frames);
-    if (ret == -EPIPE) {
-	    snd_pcm_prepare(out->pcm);
-	    ret = snd_pcm_writei(out->pcm, buffer, out_frames);
+    if (!out->worker) {
+        out->standby = 1;
+        ret = -ENODEV;
+        goto exit;
     }
 
-    if (ret > 0) {
-        out->written += ret;
+    /* The worker performs the non-blocking write loop and owns the PCM.
+     * Copy the caller's buffer so an abandoned worker can never touch
+     * memory owned by AudioFlinger after we return.
+     */
+    copy = malloc(bytes);
+    if (!copy) {
+        ret = -ENOMEM;
+        goto exit;
     }
+    memcpy(copy, buffer, bytes);
+
+    ret = (int)pcm_worker_request(out->worker, PCM_WORKER_WRITE,
+                                  copy, bytes, &abandoned);
+    if (abandoned) {
+        ALOGW("out_write timed out; abandoned output worker");
+        copy = NULL; /* worker frees it after the blocked call returns */
+        out->standby = 1;
+    } else {
+        if (ret >= 0) {
+            out->written += (unsigned int)(ret / frame_size);
+        } else if (ret != -ETIMEDOUT) {
+            out->standby = 1;
+            pcm_worker_cancel(out->worker);
+        }
+    }
+
 exit:
+    free(copy);
     pthread_mutex_unlock(&out->lock);
 
     if (ret < 0) {
@@ -516,7 +1014,9 @@ exit:
                 out_get_sample_rate(&stream->common));
     }
 
-    return bytes;
+    if (ret > 0)
+        return (ssize_t)ret;
+    return ret < 0 ? (ssize_t)ret : (ssize_t)bytes;
 }
 
 static int out_get_render_position(const struct audio_stream_out *stream,
@@ -552,82 +1052,20 @@ static int out_get_next_write_timestamp(const struct audio_stream_out *stream,
 /* must be called with hw device and input stream mutexes locked */
 static int start_input_stream(struct alsa_stream_in *in)
 {
-    struct alsa_audio_device *adev = in->dev;
-    snd_pcm_hw_params_t *hwparams;
     in->unavailable = true;
-    unsigned int pcm_retry_count = PCM_OPEN_RETRIES;
-    int ret;
+    if (in->worker && !pcm_worker_reap(&in->worker, PCM_WORKER_EXIT_WAIT_MS))
+        return -EBUSY;
 
-    while (1) {
-        ret = snd_pcm_open(&in->pcm, "pulse", SND_PCM_STREAM_CAPTURE, 0);
-        if (ret < 0) {
-            if (in->pcm != NULL) {
-                snd_pcm_close(in->pcm);
-                in->pcm = NULL;
-            }
-            if (--pcm_retry_count == 0) {
-                ALOGE("Failed to open pcm_in after %d tries", PCM_OPEN_RETRIES);
-                adev->active_input = NULL;
-                return -ENODEV;
-            }
-            usleep(PCM_OPEN_WAIT_TIME_MS * 1000);
-        } else {
-            break;
-        }
-    }
-
-    snd_pcm_hw_params_alloca(&hwparams);
-    if (snd_pcm_hw_params_any(in->pcm, hwparams) < 0) {
-        ALOGE("Can not configure this PCM device.");
-        adev->active_input = NULL;
-        return -ENODEV;
-    }
-
-    if (snd_pcm_hw_params_set_access(in->pcm, hwparams, SND_PCM_ACCESS_RW_INTERLEAVED) < 0) {
-        ALOGE("Error setting access.\n");
-        adev->active_input = NULL;
-  	    return -ENODEV;
-    }
-
-    if (snd_pcm_hw_params_set_format(in->pcm, hwparams, in->config.format) < 0) {
-        ALOGE("Error setting format.\n");
-        adev->active_input = NULL;
-  	    return -ENODEV;
-    }
-
-    if (snd_pcm_hw_params_set_rate_near(in->pcm, hwparams, &in->config.rate, 0) < 0) {
-        ALOGE("Error setting rate.\n");
-        adev->active_input = NULL;
-  	    return -ENODEV;
-    }
-
-    if (snd_pcm_hw_params_set_channels(in->pcm, hwparams, in->config.channels) < 0) {
-        ALOGE("Error setting channels.\n");
-        adev->active_input = NULL;
-  	    return -ENODEV;
-    }
-
-    if (snd_pcm_hw_params(in->pcm, hwparams) < 0) {
-        ALOGE("Error setting HW params.");
-        adev->active_input = NULL;
-        return -ENODEV;
-    }
-
-    if (snd_pcm_prepare(in->pcm) < 0) {
-       ALOGE("Can not prepare this PCM device.");
-        adev->active_input = NULL;
-        return -ENODEV;
-    }
-
-    if (snd_pcm_state(in->pcm) != SND_PCM_STATE_PREPARED) {
-        ALOGE("cannot open pcm_in driver");
-        snd_pcm_close(in->pcm);
-        adev->active_input = NULL;
-        return -ENODEV;
+    in->worker = pcm_worker_create(true, &in->config);
+    if (!in->worker) {
+        ALOGE("Failed to create input worker");
+        in->dev->active_input = NULL;
+        return -ENOMEM;
     }
 
     in->unavailable = false;
-    adev->active_input = in;
+    in->standby = false;
+    in->dev->active_input = in;
     return 0;
 }
 
@@ -689,10 +1127,10 @@ static int do_input_standby(struct alsa_stream_in *in)
     struct alsa_audio_device *adev = in->dev;
 
     if (!in->standby) {
-        snd_pcm_close(in->pcm);
-        in->pcm = NULL;
-        adev->active_input = NULL;
         in->standby = true;
+        adev->active_input = NULL;
+        if (in->worker)
+            pcm_worker_cancel(in->worker);
     }
     return 0;
 }
@@ -736,11 +1174,20 @@ static ssize_t in_read(struct audio_stream_in *stream, void* buffer,
 {
     ALOGV("in_read: bytes %zu", bytes);
 
-    int ret;
     struct alsa_stream_in *in = (struct alsa_stream_in *)stream;
     struct alsa_audio_device *adev = in->dev;
     size_t frame_size = audio_stream_in_frame_size(stream);
-    size_t in_frames = bytes / frame_size;
+    uint8_t *buf;
+    bool abandoned = false;
+    bool had_error = false;
+    ssize_t ret;
+
+    if (bytes == 0)
+        return 0;
+
+    buf = malloc(bytes);
+    if (!buf)
+        return -ENOMEM;
 
     /* acquiring hw device mutex systematically is useful if a low priority thread is waiting
      * on the output stream mutex - e.g. executing select_mode() while holding the hw device
@@ -752,41 +1199,67 @@ static ssize_t in_read(struct audio_stream_in *stream, void* buffer,
         ret = start_input_stream(in);
         if (ret != 0) {
             pthread_mutex_unlock(&adev->lock);
-            ALOGE("start_input_stream failed with code %d", ret);
+            if (ret == -EBUSY)
+                ALOGV("start_input_stream busy (old worker still exiting)");
+            else
+                ALOGE("start_input_stream failed with code %d", (int)ret);
+            memset(buffer, 0, bytes);
+            had_error = true;
             goto exit;
         }
-        in->standby = 0;
     }
 
     pthread_mutex_unlock(&adev->lock);
 
-    ret = snd_pcm_readi(in->pcm, buffer, in_frames);
-    if (ret == -EPIPE) {
-        snd_pcm_prepare(in->pcm);
-        ret = snd_pcm_readi(in->pcm, buffer, in_frames);
-    }
-
-    if (ret > 0) {
-        in->read += ret;
-    }
-
-    /*
-     * Instead of writing zeroes here, we could trust the hardware
-     * to always provide zeroes when muted.
-     */
-    if (ret >= 0 && adev->mic_mute)
+    if (!in->worker) {
+        in->standby = true;
         memset(buffer, 0, bytes);
+        had_error = true;
+        goto exit;
+    }
+
+    ret = pcm_worker_request(in->worker, PCM_WORKER_READ, buf, bytes,
+                             &abandoned);
+    if (abandoned) {
+        ALOGW("in_read timed out; abandoned input worker");
+        in->standby = true;
+        buf = NULL; /* worker frees it after its blocked call returns */
+        memset(buffer, 0, bytes);
+        had_error = true;
+    } else if (ret < 0) {
+        ALOGE("in_read failed: %d", (int)ret);
+        in->standby = true;
+        pcm_worker_cancel(in->worker);
+        memset(buffer, 0, bytes);
+        had_error = true;
+    } else {
+        size_t copy = (size_t)ret < bytes ? (size_t)ret : bytes;
+
+        memcpy(buffer, buf, copy);
+        if (copy < bytes)
+            memset((uint8_t *)buffer + copy, 0, bytes - copy);
+
+        /*
+         * Instead of writing zeroes here, we could trust the hardware
+         * to always provide zeroes when muted.
+         */
+        if (adev->mic_mute)
+            memset(buffer, 0, bytes);
+
+        if (ret > 0)
+            in->read += (unsigned int)(ret / frame_size);
+    }
 
 exit:
+    free(buf);
     pthread_mutex_unlock(&in->lock);
 
-    if (ret < 0) {
-        in_standby(&in->stream.common);
+    if (had_error) {
         usleep((int64_t)bytes * 1000000 / audio_stream_in_frame_size(stream) /
                 in_get_sample_rate(&stream->common));
     }
 
-     return bytes;
+    return (ssize_t)bytes;
 }
 
 static uint32_t in_get_input_frames_lost(struct audio_stream_in *stream)
@@ -882,7 +1355,17 @@ static int adev_open_output_stream(struct audio_hw_device *dev,
 static void adev_close_output_stream(struct audio_hw_device *dev,
         struct audio_stream_out *stream)
 {
+    struct alsa_stream_out *out = (struct alsa_stream_out *)stream;
+
     ALOGV("adev_close_output_stream...");
+    out_standby(&out->stream.common);
+    pthread_mutex_lock(&out->lock);
+    if (out->worker) {
+        pcm_worker_cancel(out->worker);
+        pcm_worker_unref(out->worker);
+        out->worker = NULL;
+    }
+    pthread_mutex_unlock(&out->lock);
     free(stream);
 }
 
@@ -1042,8 +1525,17 @@ static int adev_open_input_stream(struct audio_hw_device *dev,
 static void adev_close_input_stream(struct audio_hw_device *dev,
         			     struct audio_stream_in *in)
 {
+    struct alsa_stream_in *sin = (struct alsa_stream_in *)in;
+
     ALOGV("adev_close_input_stream...");
     in_standby(&in->common);
+    pthread_mutex_lock(&sin->lock);
+    if (sin->worker) {
+        pcm_worker_cancel(sin->worker);
+        pcm_worker_unref(sin->worker);
+        sin->worker = NULL;
+    }
+    pthread_mutex_unlock(&sin->lock);
     free(in);
     return;
 }
