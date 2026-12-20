@@ -68,6 +68,7 @@
 #define PLAYBACK_PERIOD_COUNT 4
 #define PLAYBACK_PERIOD_START_THRESHOLD 2
 #define PLAYBACK_CODEC_SAMPLING_RATE 48000
+#define PLAYBACK_WRITE_TIMEOUT_MS 1000
 #define MIN_WRITE_SLEEP_US      2000
 
 struct alsa_audio_device {
@@ -251,9 +252,27 @@ static int start_output_stream(struct alsa_stream_out *out)
         return -ENODEV;
     }
 
+    if (out->pcm == NULL || snd_pcm_nonblock(out->pcm, 1) < 0) {
+        ALOGE("Cannot set pcm_out to non-blocking mode");
+        if (out->pcm != NULL) {
+            snd_pcm_close(out->pcm);
+            out->pcm = NULL;
+        }
+        adev->active_output = NULL;
+        return -ENODEV;
+    }
+
     out->unavailable = false;
     adev->active_output = out;
     return 0;
+}
+
+static int64_t monotonic_ms(void)
+{
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static uint32_t out_get_sample_rate(const struct audio_stream *stream)
@@ -476,11 +495,13 @@ static int out_set_volume(struct audio_stream_out *stream, float left,
 static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
         size_t bytes)
 {
-    int ret;
+    int ret = 0;
     struct alsa_stream_out *out = (struct alsa_stream_out *)stream;
     struct alsa_audio_device *adev = out->dev;
     size_t frame_size = audio_stream_out_frame_size(stream);
     size_t out_frames = bytes / frame_size;
+    size_t bytes_written = 0;
+    int64_t deadline_ms;
 
     /* acquiring hw device mutex systematically is useful if a low priority thread is waiting
      * on the output stream mutex - e.g. executing select_mode() while holding the hw device
@@ -499,14 +520,60 @@ static ssize_t out_write(struct audio_stream_out *stream, const void* buffer,
 
     pthread_mutex_unlock(&adev->lock);
 
-    ret = snd_pcm_writei(out->pcm, buffer, out_frames);
-    if (ret == -EPIPE) {
-	    snd_pcm_prepare(out->pcm);
-	    ret = snd_pcm_writei(out->pcm, buffer, out_frames);
-    }
+    /* The PCM is opened non-blocking so a host stream that stops draining
+     * cannot wedge this thread (and the whole HAL) in snd_pcm_writei()
+     * forever. Wait for writable space with a bounded no-progress deadline
+     * instead; progress resets the deadline so large writes still drain.
+     */
+    deadline_ms = monotonic_ms() + PLAYBACK_WRITE_TIMEOUT_MS;
+    while (out_frames > 0) {
+        snd_pcm_sframes_t written = snd_pcm_writei(
+                out->pcm, (const char *)buffer + bytes_written, out_frames);
 
-    if (ret > 0) {
-        out->written += ret;
+        if (written > 0) {
+            out->written += written;
+            bytes_written += written * frame_size;
+            out_frames -= written;
+            deadline_ms = monotonic_ms() + PLAYBACK_WRITE_TIMEOUT_MS;
+            continue;
+        }
+
+        if (written == -EPIPE) {
+            int64_t remaining = deadline_ms - monotonic_ms();
+
+            if (remaining <= 0) {
+                ret = -ETIMEDOUT;
+                break;
+            }
+            if (snd_pcm_prepare(out->pcm) < 0) {
+                ret = -EIO;
+                break;
+            }
+            continue;
+        }
+
+        if (written == -EAGAIN) {
+            int64_t remaining = deadline_ms - monotonic_ms();
+            int wait_ret;
+
+            if (remaining > 0) {
+                wait_ret = snd_pcm_wait(out->pcm, (int)remaining);
+                if (wait_ret > 0) {
+                    continue;
+                }
+                if (wait_ret < 0) {
+                    ret = wait_ret;
+                    break;
+                }
+            }
+            ALOGE("out_write timed out after writing %zu of %zu frames",
+                  bytes_written / frame_size, bytes / frame_size);
+            ret = -ETIMEDOUT;
+            break;
+        }
+
+        ret = written < 0 ? written : -EIO;
+        break;
     }
 exit:
     pthread_mutex_unlock(&out->lock);
@@ -516,7 +583,10 @@ exit:
                 out_get_sample_rate(&stream->common));
     }
 
-    return bytes;
+    if (bytes_written > 0) {
+        return (ssize_t)bytes_written;
+    }
+    return ret < 0 ? ret : (ssize_t)bytes;
 }
 
 static int out_get_render_position(const struct audio_stream_out *stream,
