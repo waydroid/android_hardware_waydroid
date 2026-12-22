@@ -37,6 +37,7 @@ struct waydroid_mode;
 
 class subsurface_cursor_handler : public cursor_handler {
     std::string window_key;
+    size_t cursor_layer_index = 0;
 
     void clear_previous_subsurface_if_needed(waydroid_hwc_composer_device_1 *pdev);
 

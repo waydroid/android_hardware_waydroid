@@ -116,6 +116,12 @@ namespace {
         }
         std::shared_ptr<buffer> buf = find_cached_buffer(pdev, metadata, layer->handle);
 
+        if ((layer->flags & HWC_IS_CURSOR_LAYER) &&
+            pdev->display->gtype == GrallocType::GRALLOC_ANDROID && buf && buf->isShm) {
+            pdev->display->ctl->buffer_map.erase(layer->handle);
+            buf.reset();
+        }
+
         if (!buf) {
             std::unique_ptr<buffer> result;
             if (layer->flags & HWC_IS_CURSOR_LAYER)
@@ -585,10 +591,15 @@ static void reset_per_commit_state_window(waydroid_hwc_composer_device_1 *pdev) 
 }
 
 static void init_cursor_handler(waydroid_hwc_composer_device_1 *pdev) {
-    if (!property_get_bool("persist.waydroid.cursor_on_subsurface", false)) {
-        pdev->display->cursor_handler.reset(new wl_cursor_cursor_handler(pdev));
-    } else {
+    auto *display = pdev->display;
+    // Pixel's mapper can abort inside EGL when copying an Android cursor to SHM.
+    // A subsurface imports the buffer through android_wlegl like other layers.
+    bool avoid_readback = display->gtype == GrallocType::GRALLOC_ANDROID &&
+                          !display->ctl->supports_cursor_hw_buffer;
+    if (avoid_readback || property_get_bool("persist.waydroid.cursor_on_subsurface", false)) {
         pdev->display->cursor_handler.reset(new subsurface_cursor_handler());
+    } else {
+        pdev->display->cursor_handler.reset(new wl_cursor_cursor_handler(pdev));
     }
 }
 
@@ -812,14 +823,19 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
     bool found_cursor = false;
     for (size_t l = 0; l < contents->numHwLayers; l++) {
         auto *layer = &contents->hwLayers[l];
-        if (layer->flags & HWC_IS_CURSOR_LAYER) {
+        if (layer->flags & HWC_IS_CURSOR_LAYER)
             found_cursor = true;
-            pdev->display->cursor_handler->apply_cursor(pdev, layer, l);
-        } else {
+        else
             mode->handle_layer(pdev, layer, l);
-        }
     }
-    if (!found_cursor) {
+    if (found_cursor) {
+        // Append cursor subsurfaces after content so they stay above it.
+        for (size_t l = 0; l < contents->numHwLayers; l++) {
+            auto *layer = &contents->hwLayers[l];
+            if (layer->flags & HWC_IS_CURSOR_LAYER)
+                pdev->display->cursor_handler->apply_cursor(pdev, layer, l);
+        }
+    } else {
         pdev->display->cursor_handler->reset_cursor(pdev);
     }
 
@@ -1205,25 +1221,29 @@ std::unique_ptr<buffer> cursor_handler::create_buffer(waydroid_hwc_composer_devi
 };
 
 void subsurface_cursor_handler::clear_previous_subsurface_if_needed(waydroid_hwc_composer_device_1 *pdev) {
-    /* If should_compose is set, remaining subsurface are cleared in post_processing.
-     * In this case we can skip it here */
-    if (!pdev->should_compose && !window_key.empty()) {
-        auto window_it = pdev->display->windows.find(window_key);
-        if (window_it == pdev->display->windows.end()) {
-            // Window was closed this hwc_set
-            return;
-        }
+    if (window_key.empty())
+        return;
 
-        assert(window_it->second->layers.size() == 2);
-        auto &last_layer = window_it->second->layers[window_it->second->layers.size() - 1];
-        last_layer.attach_buffer(nullptr);
-        wl_surface_commit(last_layer.surface);
+    auto it = pdev->display->windows.find(window_key);
+    if (it != pdev->display->windows.end() && it->second->conn->is_ctl) {
+        auto &window = *it->second;
+        if (cursor_layer_index >= static_cast<size_t>(window.lastLayer) &&
+            cursor_layer_index < window.layers.size()) {
+            auto &layer = window.layers[cursor_layer_index];
+            if (layer.subsurface) {
+                layer.attach_buffer(nullptr);
+                wl_surface_commit(layer.surface);
+            }
+        }
     }
-    window_key = {};
+    window_key.clear();
 }
 
 int subsurface_cursor_handler::apply_cursor(waydroid_hwc_composer_device_1* pdev, hwc_layer_1* hwc_layer, size_t hwc_layer_index) {
-    if (!pdev->display->ctl->pointer_surface) {
+    auto *display = pdev->display;
+    auto &ctl = *display->ctl;
+    if (!ctl.subcompositor || !ctl.pointer || !ctl.pointer_surface || display->dozing.load() ||
+        (display->gtype == GrallocType::GRALLOC_ANDROID && !ctl.android_wlegl)) {
         if (hwc_layer->acquireFenceFd != -1) {
             close(hwc_layer->acquireFenceFd);
         }
@@ -1243,7 +1263,8 @@ int subsurface_cursor_handler::apply_cursor(waydroid_hwc_composer_device_1* pdev
                       return layer.surface == pdev->display->ctl->pointer_surface;
                   });
     });
-    if (window_it == pdev->display->windows.end()) {
+    // A cursor-only frame must not replace the window's content layer.
+    if (window_it == pdev->display->windows.end() || window_it->second->lastLayer == 0) {
         if (hwc_layer->acquireFenceFd != -1) {
             close(hwc_layer->acquireFenceFd);
         }
@@ -1251,15 +1272,24 @@ int subsurface_cursor_handler::apply_cursor(waydroid_hwc_composer_device_1* pdev
         return 0;
     }
 
-
-    int res = apply_hwc_layer_to_window(pdev, hwc_layer, hwc_layer_index, window_it->second.get());
-    if (res == 0) {
-        window_key = window_it->first;
-        return 0;
-    } else {
-        window_key = {};
+    auto &window = *window_it->second;
+    const size_t layer_index = window.lastLayer;
+    int res = apply_hwc_layer_to_window(pdev, hwc_layer, hwc_layer_index, &window);
+    clear_previous_subsurface_if_needed(pdev);
+    if (layer_index == static_cast<size_t>(window.lastLayer))
         return res;
+
+    window_key = window_it->first;
+    cursor_layer_index = layer_index;
+    if (res == 0) {
+        wl_pointer_set_cursor(ctl.pointer, ctl.pointer_enter_serial, nullptr, 0, 0);
+    } else {
+        auto &layer = window.layers[layer_index];
+        layer.attach_buffer(nullptr);
+        wl_surface_commit(layer.surface);
+        window_key.clear();
     }
+    return res;
 }
 
 int subsurface_cursor_handler::reset_cursor(waydroid_hwc_composer_device_1* pdev) {
@@ -1267,13 +1297,7 @@ int subsurface_cursor_handler::reset_cursor(waydroid_hwc_composer_device_1* pdev
     return 0;
 }
 
-int subsurface_cursor_handler::on_cursor_enter(display* display) {
-    if (display->ctl->pointer) {
-        wl_pointer_set_cursor(display->ctl->pointer, display->ctl->pointer_enter_serial,
-                              nullptr,
-                              0,
-                              0);
-    }
+int subsurface_cursor_handler::on_cursor_enter(display*) {
     return 0;
 }
 
