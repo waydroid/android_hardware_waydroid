@@ -2124,6 +2124,10 @@ create_display(const char *gralloc)
     wl_registry_add_listener(display->registry,
                  &registry_listener, display);
     wl_display_roundtrip(display->display);
+    // Drain initial events (e.g. zwp_linux_dmabuf_v1 format/modifier advertisements)
+    // from globals bound during the first roundtrip before spawning the Wayland thread
+    // or exposing display->formats / display->modifiers to other threads.
+    wl_display_roundtrip(display->display);
 
     if (pthread_create(&display->wayland_thread, nullptr, hwc_wayland_thread, display->display) != 0) {
         ALOGE("Couldn't create wayland thread");
