@@ -172,7 +172,7 @@ finished_calibrating(struct display *d)
 
 void
 do_hotplug(struct display *display) {
-    if (display->touch) {
+    if (display->touch || display->ctrlScrollZoom) {
         char property[PROPERTY_VALUE_MAX];
         int width = floor(display->width * display->scale);
         int height = floor(display->height * display->scale);
@@ -191,6 +191,8 @@ do_hotplug(struct display *display) {
         remove(INPUT_PIPE_NAME[INPUT_TOUCH]);
         mkfifo(INPUT_PIPE_NAME[INPUT_TOUCH], S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
         chown(INPUT_PIPE_NAME[INPUT_TOUCH], 1000, 1000);
+        for (int i = 0; i < MAX_TOUCHPOINTS; i++)
+            display->touch_id[i] = -1;
     }
     if (display->procs && display->procs->invalidate) {
         display->needHotplug = true;
@@ -717,6 +719,15 @@ window::layer& window::create_new_layer() {
     return layers.emplace_back(surface, viewport, subsurface);
 }
 
+static bool
+pinch_active(struct display *display);
+
+static void
+pinch_zoom(struct display *display, double factor);
+
+static void
+pinch_end(struct display *display);
+
 static int
 ensure_pipe(struct display* display, int input_type)
 {
@@ -764,6 +775,9 @@ send_key_event(display *data, uint32_t key, wl_keyboard_key_state state)
     if (res < sizeof(event))
         ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
     display->keysDown[(uint8_t)key] = state;
+
+    if ((key == KEY_LEFTCTRL || key == KEY_RIGHTCTRL) && state == WL_KEYBOARD_KEY_STATE_RELEASED)
+        pinch_end(display);
 }
 
 static void
@@ -893,6 +907,7 @@ pointer_handle_leave(void *data, struct wl_pointer *,
                      uint32_t, struct wl_surface *)
 {
     struct display *display = (struct display *)data;
+    pinch_end(display);
     display->pointer_surface = NULL;
 }
 
@@ -924,6 +939,13 @@ pointer_handle_motion(void *data, struct wl_pointer *,
     }
     x += display->layers[display->pointer_surface].x;
     y += display->layers[display->pointer_surface].y;
+
+    // Android cancels the pinch as soon as the mouse moves
+    if (pinch_active(display)) {
+        if (std::hypot(x - display->ptrPrvX, y - display->ptrPrvY) < 8 * display->scale)
+            return;
+        pinch_end(display);
+    }
 
     ADD_EVENT(EV_ABS, ABS_X, x);
     ADD_EVENT(EV_ABS, ABS_Y, y);
@@ -992,6 +1014,8 @@ pointer_handle_button(void *data, struct wl_pointer *,
     if (!display->pointer_surface)
         return;
 
+    pinch_end(display);
+
     if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
         ALOGE("%s:%d error in touch clock_gettime: %s",
               __FILE__, __LINE__, strerror(errno));
@@ -1020,6 +1044,13 @@ pointer_handle_axis(void *data, struct wl_pointer *,
 
     if (!display->pointer_surface)
         return;
+
+    if (display->ctrlScrollZoom && !display->relative_pointer &&
+        (display->keysDown[KEY_LEFTCTRL] || display->keysDown[KEY_RIGHTCTRL])) {
+        if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL)
+            pinch_zoom(display, std::pow(1.1, -fVal));
+        return;
+    }
 
     if (!display->reverseScroll) {
         fVal = -fVal;
@@ -1148,6 +1179,7 @@ touch_handle_down(void *data, struct wl_touch *,
     if (ensure_pipe(display, INPUT_TOUCH))
         return;
 
+    pinch_end(display);
     int touch_id = create_touch_id(display, id);
     display->touch_surfaces[id] = surface;
 
@@ -1340,6 +1372,85 @@ static const struct wl_touch_listener touch_listener = {
     touch_handle_orientation,
 };
 
+// Wayland touch ids are never negative, and -1 marks a free slot
+static const int PINCH_IDS[2] = { -2, -3 };
+
+static bool
+pinch_active(struct display *display)
+{
+    return get_touch_id(display, PINCH_IDS[0]) != -1;
+}
+
+static void
+pinch_send(struct display *display, double distance, double max)
+{
+    struct input_event event[11];
+    struct timespec rt;
+    unsigned int res, n = 0;
+
+    double width = floor(display->width * display->scale);
+    double center = std::max(max / 2, std::min((double)display->ptrPrvX, width - 1 - max / 2));
+
+    if (clock_gettime(CLOCK_MONOTONIC, &rt) == -1) {
+        ALOGE("%s:%d error in touch clock_gettime: %s",
+              __FILE__, __LINE__, strerror(errno));
+    }
+
+    for (int i = 0; i < 2; i++) {
+        int touch_id = get_touch_id(display, PINCH_IDS[i]);
+        if (touch_id == -1)
+            return;
+
+        ADD_EVENT(EV_ABS, ABS_MT_SLOT, touch_id);
+        ADD_EVENT(EV_ABS, ABS_MT_TRACKING_ID, touch_id);
+        ADD_EVENT(EV_ABS, ABS_MT_POSITION_X, int(center + (i ? distance : -distance) / 2));
+        ADD_EVENT(EV_ABS, ABS_MT_POSITION_Y, display->ptrPrvY);
+        ADD_EVENT(EV_ABS, ABS_MT_PRESSURE, 50);
+    }
+    ADD_EVENT(EV_SYN, SYN_REPORT, 0);
+
+    res = write(display->input_fd[INPUT_TOUCH], &event, sizeof(event));
+    if (res < sizeof(event))
+        ALOGE("Failed to write event for InputFlinger: %s", strerror(errno));
+}
+
+static void
+pinch_zoom(struct display *display, double factor)
+{
+    // Android ignores pinches narrower than 27mm, which is 191px at the default density
+    double min = 200 * display->scale;
+    double max = std::min(4 * min, 0.9 * display->width * display->scale);
+    double distance = display->pinchDistance * factor;
+
+    if (ensure_pipe(display, INPUT_TOUCH))
+        return;
+
+    if (!pinch_active(display) || distance < min - 1 || distance > max + 1) {
+        pinch_end(display);
+        for (int i = 0; i < MAX_TOUCHPOINTS; i++) {
+            if (display->touch_id[i] != -1)
+                return;
+        }
+
+        create_touch_id(display, PINCH_IDS[0]);
+        create_touch_id(display, PINCH_IDS[1]);
+        distance = factor > 1 ? min : max;
+        pinch_send(display, distance, max);
+        distance = std::max(min, std::min(distance * factor, max));
+    }
+
+    display->pinchDistance = distance;
+    pinch_send(display, distance, max);
+}
+
+static void
+pinch_end(struct display *display)
+{
+    // Cancelled rather than lifted, so that nothing below the fingers gets clicked
+    if (pinch_active(display))
+        touch_handle_cancel(display, display->touch);
+}
+
 static void
 xdg_wm_base_ping(void *, struct xdg_wm_base *wm_base, uint32_t serial)
 {
@@ -1355,6 +1466,7 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
 {
     struct display *d = (struct display*)data;
     enum wl_seat_capability caps = (enum wl_seat_capability) wl_caps;
+    bool has_touch_pipe = d->touch || d->ctrlScrollZoom;
 
     if ((caps & WL_SEAT_CAPABILITY_POINTER) && !d->pointer) {
         d->pointer = wl_seat_get_pointer(seat);
@@ -1362,10 +1474,12 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
         d->ptrPrvX = 0;
         d->ptrPrvY = 0;
         d->reverseScroll = property_get_bool("persist.waydroid.reverse_scrolling", false);
+        d->ctrlScrollZoom = property_get_bool("persist.waydroid.ctrl_scroll_zoom", true);
         mkfifo(INPUT_PIPE_NAME[INPUT_POINTER], S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
         chown(INPUT_PIPE_NAME[INPUT_POINTER], 1000, 1000);
         wl_pointer_add_listener(d->pointer, &pointer_listener, d);
     } else if (!(caps & WL_SEAT_CAPABILITY_POINTER) && d->pointer) {
+        pinch_end(d);
         remove(INPUT_PIPE_NAME[INPUT_POINTER]);
         wl_pointer_destroy(d->pointer);
         d->pointer = NULL;
@@ -1383,17 +1497,23 @@ seat_handle_capabilities(void *data, struct wl_seat *seat, uint32_t wl_caps)
         d->keyboard = NULL;
     }
 
-    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !d->touch) {
-        d->touch = wl_seat_get_touch(seat);
+    if (!has_touch_pipe && ((caps & WL_SEAT_CAPABILITY_TOUCH) || d->ctrlScrollZoom)) {
         d->input_fd[INPUT_TOUCH] = -1;
         mkfifo(INPUT_PIPE_NAME[INPUT_TOUCH], S_IRUSR | S_IWUSR | S_IRGRP | S_IWGRP);
         chown(INPUT_PIPE_NAME[INPUT_TOUCH], 1000, 1000);
         for (int i = 0; i < MAX_TOUCHPOINTS; i++)
             d->touch_id[i] = -1;
+    }
+
+    if ((caps & WL_SEAT_CAPABILITY_TOUCH) && !d->touch) {
+        d->touch = wl_seat_get_touch(seat);
         wl_touch_set_user_data(d->touch, d);
         wl_touch_add_listener(d->touch, &touch_listener, d);
     } else if (!(caps & WL_SEAT_CAPABILITY_TOUCH) && d->touch) {
-        remove(INPUT_PIPE_NAME[INPUT_TOUCH]);
+        if (d->ctrlScrollZoom)
+            touch_handle_cancel(d, d->touch);
+        else
+            remove(INPUT_PIPE_NAME[INPUT_TOUCH]);
         wl_touch_destroy(d->touch);
         d->touch = NULL;
     }
