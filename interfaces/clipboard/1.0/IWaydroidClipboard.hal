@@ -16,6 +16,19 @@
 package vendor.waydroid.clipboard@1.0;
 
 interface IWaydroidClipboard {
+    /** One representation of a clip. The handle holds a single memfd. */
+    struct Format {
+        string mime;
+        handle data;
+    };
+
     sendClipboardData(string value);
     getClipboardData() generates (string value);
+
+    /** Offers every format of an Android clip. Hosts without support take text only. */
+    setClip(vec<Format> formats) generates (bool supported);
+    /** Returns the host's clip once. No formats means nothing new. */
+    getClip() generates (bool supported, vec<Format> formats);
+    /** Content of a running Android drag that may leave its window. Empty ends it. */
+    setDrag(vec<Format> formats) generates (bool supported);
 };

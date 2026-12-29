@@ -38,6 +38,13 @@ struct WaydroidClipboard : public V1_0::IWaydroidClipboard {
     // Methods from ::vendor::waydroid::clipboard::V1_0::IWaydroidClipboard follow.
     Return<void> sendClipboardData(const hidl_string& value) override;
     Return<void> getClipboardData(getClipboardData_cb _hidl_cb) override;
+    // Text only here, so Android falls back to the calls above.
+    Return<bool> setClip(const hidl_vec<Format>&) override { return false; }
+    Return<bool> setDrag(const hidl_vec<Format>&) override { return false; }
+    Return<void> getClip(getClip_cb _hidl_cb) override {
+        _hidl_cb(false, {});
+        return Void();
+    }
   private:
     struct display *mDisplay;
 };
