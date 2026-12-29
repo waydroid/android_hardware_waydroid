@@ -1,0 +1,13 @@
+on early-init
+    mkdir /dev/input 0755 system system
+
+# Lomiri matches the window to its desktop file by the last argument.
+service surfaceflinger /system_ext/bin/waydroid-compositor init /dev/binder --desktop_file_hint=Waydroid.desktop
+    class core animation
+    user system
+    group graphics drmrpc readproc
+    # The Wayland socket belongs to the host user, whose ID is not known here.
+    capabilities SYS_NICE DAC_OVERRIDE
+    onrestart restart --only-if-running zygote
+    task_profiles HighPerformance
+    setenv SF_PACKAGED 1

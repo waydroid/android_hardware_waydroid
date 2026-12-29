@@ -1,0 +1,80 @@
+cc_library_static {
+    name: "libwaydroid_task_scene",
+    host_supported: true,
+    srcs: ["scene.c"],
+    export_include_dirs: ["."],
+    cflags: [
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ],
+}
+
+cc_test_host {
+    name: "waydroid_task_scene_test",
+    srcs: ["scene-test.c"],
+    static_libs: ["libwaydroid_task_scene"],
+    gtest: false,
+}
+
+// Replaces SurfaceFlinger and the hardware composer with a Wayland client.
+// Products opt in with WAYDROID_NATIVE_COMPOSITOR := true.
+cc_binary {
+    name: "waydroid-compositor",
+    system_ext_specific: true,
+    init_rc: ["waydroid-compositor.rc"],
+    overrides: ["surfaceflinger"],
+    srcs: [
+        "capture.cpp",
+        "card-input.cpp",
+        "clipboard.cpp",
+        "color.cpp",
+        "compose.cpp",
+        "direct.cpp",
+        "display.cpp",
+        "gles.cpp",
+        "layers.cpp",
+        "output.cpp",
+        "pixels.cpp",
+        "platform.cpp",
+        "present.c",
+        "sampling.cpp",
+        "scene.c",
+        "seat.c",
+    ],
+    cflags: [
+        "-Wall",
+        "-Wno-missing-field-initializers",
+        "-Wno-unused-parameter",
+        "-DSF_NO_TESTS",
+    ],
+    shared_libs: [
+        "libEGL",
+        "libGLESv2",
+        "libbinder",
+        "libcutils",
+        "libgui",
+        "libhidlbase",
+        "libinput",
+        "liblog",
+        "libui",
+        "libutils",
+        "libyuv",
+    ],
+    static_libs: [
+        "iinputflinger_aidl_lib_static",
+        "libffi",
+        "libwayland_client_static",
+        "libwayland_extension_client_protocols",
+        // Static, so the vendor copy is never picked up instead.
+        "vendor.waydroid.clipboard@1.0",
+    ],
+    header_libs: [
+        "libdrm_headers",
+        "libhardware_headers",
+        "minigbm_headers",
+    ],
+    include_dirs: ["external/minigbm/cros_gralloc"],
+    generated_sources: ["wayland_android_client_protocol_sources"],
+    generated_headers: ["wayland_android_client_protocol_headers"],
+}
