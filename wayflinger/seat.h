@@ -51,6 +51,8 @@ bool seat_map(const struct seat_target *, int *x, int *y);
 bool seat_left_surface(const struct seat *);
 // Wakes Android when the user comes back to a window.
 void seat_wake(struct seat *);
+// Ends a touch the host will not finish.
+void seat_cancel_touch(struct seat *);
 void seat_bind(struct seat *, struct wl_registry *, uint32_t name);
 void seat_forget(struct seat *, struct seat_target *);
 void seat_close(struct seat *);

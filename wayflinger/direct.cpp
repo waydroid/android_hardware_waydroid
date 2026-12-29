@@ -1341,6 +1341,7 @@ void notifyOrganizer(Shared& shared, const DirectSource& source, int32_t id, Win
         window.hidden = window.unseen();
         info("card %s %s", window.package.c_str(), window.hidden ? "hidden" : "shown");
         window.shownAt = window.hidden ? 0 : android::elapsedRealtime();
+        if (window.hidden && window.conn) seat_cancel_touch(&window.conn->seat);
         source.cardEvent(id, window.hidden ? CardEvent::Hide : CardEvent::Show, {}, false);
     }
     if (window.hidden) return;

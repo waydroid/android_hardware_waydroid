@@ -1,4 +1,8 @@
 #include <assert.h>
+#include <string.h>
+#include <wayland-client.h>
+// Test surfaces are the targets themselves.
+#define wl_surface_get_user_data(surface) ((void *)(surface))
 #include "seat.c"
 
 static void check_packet(int fd, int slot, int tracking, int x, int y)
@@ -120,6 +124,43 @@ static bool target_key(void *data, bool focused)
     return true;
 }
 
+static char calls[16];
+
+static bool record(void *data, enum seat_action action, int index,
+                   const struct seat_point *points, int count)
+{
+    char call[] = {*(char *)data, "dmuc"[action], 0};
+    strcat(calls, call);
+    return true;
+}
+
+static void test_lost_up(void)
+{
+    struct extent size = {100, 100};
+    struct seat_target a = {size, size, size, .data = "A", .touch = record};
+    struct seat_target b = {size, size, size, .data = "B", .touch = record};
+    struct seat first = {.used = INT64_MAX}, second = {.used = INT64_MAX};
+    struct wl_surface *on_a = (struct wl_surface *)&a, *on_b = (struct wl_surface *)&b;
+    // The host never ends the touch on A.
+    down(&first, NULL, 0, 0, on_a, 0, 0, 0);
+    down(&second, NULL, 0, 0, on_b, 0, 0, 0);
+    up(&second, NULL, 0, 0, 0);
+    assert(!strcmp(calls, "AdAcBdBu") && !first.gesture && !second.gesture);
+    calls[0] = 0;
+    // The same window can be the next one touched.
+    down(&first, NULL, 0, 0, on_a, 0, 0, 0);
+    down(&first, NULL, 0, 0, on_a, 0, 0, 0);
+    up(&first, NULL, 0, 0, 0);
+    assert(!strcmp(calls, "AdAcAdAu") && !first.gesture);
+    calls[0] = 0;
+    // A second finger is not a lost touch.
+    down(&first, NULL, 0, 0, on_a, 0, 0, 0);
+    down(&first, NULL, 0, 0, on_a, 1, 0, 0);
+    seat_cancel_touch(&first);
+    up(&first, NULL, 0, 0, 0);
+    assert(!strcmp(calls, "AdAdAc") && !first.gesture);
+}
+
 int main(void)
 {
     int fds[2];
@@ -177,5 +218,6 @@ int main(void)
     assert(packet[2].code == KEY_A && packet[2].value == 0);
     close(fds[0]);
     close(fds[1]);
+    test_lost_up();
     puts("seat tests passed");
 }

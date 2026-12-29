@@ -123,6 +123,9 @@ bool seat_left_surface(const struct seat *s)
                                     s->y >= t->surface.height * 256);
 }
 
+// Android accepts one injected gesture at a time, over all windows.
+static struct seat *touching;
+
 static void contact(struct seat *s, struct seat_target *target, int64_t id,
                     enum seat_action action, int x, int y)
 {
@@ -149,6 +152,8 @@ static void contact(struct seat *s, struct seat_target *target, int64_t id,
         s->slots[slot].y = y;
     }
     s->gesture = target;
+    if (target->touch)
+        touching = s;
     bool sent = target->touch ? route_contact(s, slot, action)
                               : fifo_contact(s, slot, action, x, y);
     if (sent || action == SEAT_UP) {
@@ -190,7 +195,15 @@ static void down(void *data, struct wl_touch *touch, uint32_t serial, uint32_t t
     struct seat *s = data;
     s->serial = serial;
     wake_if_idle(s);
-    contact(data, target_of(surface), id, SEAT_DOWN, x, y);
+    struct seat_target *target = target_of(surface);
+    // Lomiri can take over a swipe without ending the touch. Android would
+    // refuse every new touch until the old one ends.
+    if (target && target->touch && touching && touching != s)
+        seat_cancel_touch(touching);
+    for (int i = 0; i < 10; ++i)
+        if (s->slots[i].active && s->slots[i].id == id)
+            seat_cancel_touch(s);
+    contact(s, target, id, SEAT_DOWN, x, y);
 }
 
 static void motion(void *data, struct wl_touch *touch, uint32_t time, int32_t id,
@@ -208,9 +221,8 @@ static void up(void *data, struct wl_touch *touch, uint32_t serial, uint32_t tim
 
 static void frame(void *data, struct wl_touch *touch) {}
 
-static void cancel(void *data, struct wl_touch *touch)
+void seat_cancel_touch(struct seat *s)
 {
-    struct seat *s = data;
     if (s->gesture && s->gesture->touch) {
         route_contact(s, -1, SEAT_CANCEL);
         for (int i = 0; i < 10; ++i)
@@ -221,6 +233,11 @@ static void cancel(void *data, struct wl_touch *touch)
     for (int i = 0; i < 10; ++i)
         if (s->slots[i].active)
             contact(s, s->gesture, s->slots[i].id, SEAT_UP, 0, 0);
+}
+
+static void cancel(void *data, struct wl_touch *touch)
+{
+    seat_cancel_touch(data);
 }
 
 static uint32_t meta_state(const struct seat *s)
@@ -503,6 +520,8 @@ void seat_close(struct seat *s)
 {
     if (s->handle) {
         capabilities(s, s->handle, 0);
+        if (touching == s)
+            touching = NULL;
         release_pipe(&touch_pipe, s->touch_fd);
         s->touch_fd = -1;
         wl_seat_destroy(s->handle);
