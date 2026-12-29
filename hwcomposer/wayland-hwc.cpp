@@ -52,6 +52,7 @@
 #include <syscall.h>
 #include <cmath>
 #include <algorithm>
+#include <charconv>
 
 #include <libsync/sw_sync.h>
 #include <sync/sync.h>
@@ -229,6 +230,20 @@ xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
 static void
 send_key_event(display *data, uint32_t key, wl_keyboard_key_state state);
 
+// Task IDs come from layer names, so they are not guaranteed to be numbers.
+// std::stoi() would throw on those, and nothing in here can catch it.
+// Returns -1 if the string is not a valid task ID.
+static int
+parse_task_id(const std::string& str)
+{
+    int id = -1;
+    const char *end = str.data() + str.size();
+    const auto res = std::from_chars(str.data(), end, id);
+    if (res.ec != std::errc() || res.ptr != end || id < 0)
+        return -1;
+    return id;
+}
+
 static void
 xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
 {
@@ -245,7 +260,11 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
                 property_set("waydroid.active_apps", "none");
                 display->task->removeAllVisibleRecentTasks();
             } else {
-                display->task->removeTask(stoi(window->taskID));
+                const int taskID = parse_task_id(window->taskID);
+                if (taskID >= 0)
+                    display->task->removeTask(taskID);
+                else
+                    ALOGW("Not removing task with invalid ID '%s'", window->taskID.c_str());
             }
         }
     }
@@ -820,8 +839,11 @@ keyboard_handle_enter(void *data, struct wl_keyboard *,
         if (!window)
             return; // Window was destroyed in hwc_set
 
-        if (window->taskID != "none" && window->taskID != "0")
-            taskID = stoi(window->taskID);
+        if (window->taskID != "none" && window->taskID != "0") {
+            taskID = parse_task_id(window->taskID);
+            if (taskID < 0)
+                ALOGW("Not focusing task with invalid ID '%s'", window->taskID.c_str());
+        }
     }
 
     if (display->task != nullptr && taskID >= 0)
