@@ -478,6 +478,14 @@ static const struct wp_fractional_scale_v1_listener fractional_scale_listener = 
     .preferred_scale = fractional_scale_handle_preferred_scale
 };
 
+template<class T>
+static T *wrap_for_queue(T *proxy, struct wl_event_queue *queue)
+{
+    T *wrapper = static_cast<T *>(wl_proxy_create_wrapper(proxy));
+    wl_proxy_set_queue(reinterpret_cast<struct wl_proxy *>(wrapper), queue);
+    return wrapper;
+}
+
 std::unique_ptr<window>
 window::create(struct display *display, bool use_subsurfaces, std::string appID, std::string taskID, hwc_color_t color)
 {
@@ -508,9 +516,14 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
     // Is this the first window created?
     bool calibrating = !display->height || !display->width;
 
+    // Not the default queue: hwc_wayland_thread could take the event we wait for
+    struct wl_event_queue *queue = wl_display_create_queue(display->display);
+
     if (display->wm_base) {
+        auto wm_base = wrap_for_queue(display->wm_base, queue);
         window->xdg_surface =
-                xdg_wm_base_get_xdg_surface(display->wm_base, window->surface);
+                xdg_wm_base_get_xdg_surface(wm_base, window->surface);
+        wl_proxy_wrapper_destroy(wm_base);
         assert(window->xdg_surface);
         xdg_surface_add_listener(window->xdg_surface,
                                      &xdg_surface_listener, window.get());
@@ -519,8 +532,10 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
         assert(window->xdg_toplevel);
         xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window.get());
     } else if (display->shell) {
+        auto shell = wrap_for_queue(display->shell, queue);
         window->shell_surface =
-            wl_shell_get_shell_surface(display->shell, window->surface);
+            wl_shell_get_shell_surface(shell, window->surface);
+        wl_proxy_wrapper_destroy(shell);
         assert(window->shell_surface);
         wl_shell_surface_add_listener(window->shell_surface, &shell_surface_listener, window.get());
         wl_shell_surface_set_toplevel(window->shell_surface);
@@ -545,16 +560,19 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
 
     wl_surface_commit(window->surface);
     // Wait for first configure event
+    int ret;
     do {
-        wl_display_roundtrip(display->display);
-    } while (!window->configured);
+        ret = wl_display_roundtrip_queue(display->display, queue);
+    } while (ret != -1 && !window->configured);
 
     if (calibrating) {
         wp_fractional_scale_v1* fs = nullptr;
         if (display->fractional_scale_manager) {
             // We only support one global scale
+            auto manager = wrap_for_queue(display->fractional_scale_manager, queue);
             fs = wp_fractional_scale_manager_v1_get_fractional_scale(
-                    display->fractional_scale_manager, window->surface);
+                    manager, window->surface);
+            wl_proxy_wrapper_destroy(manager);
             wp_fractional_scale_v1_add_listener(fs, &fractional_scale_listener, display);
         }
 
@@ -567,7 +585,7 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
         if (window->viewport && display->req_width && display->req_height)
             wp_viewport_set_destination(window->viewport, display->req_width, display->req_height);
         wl_surface_commit(window->surface);
-        wl_display_roundtrip(display->display);
+        wl_display_roundtrip_queue(display->display, queue);
 
         if (fs) {
             wp_fractional_scale_v1_destroy(fs);
@@ -585,6 +603,22 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
         if (!display->isMaximized)
             window->set_maximize(false);
     }
+
+    // Hand the window to hwc_wayland_thread. No thread can read events while we
+    // are prepared to, so none is left behind on our queue.
+    bool prepared;
+    do {
+        prepared = wl_display_prepare_read_queue(display->display, queue) == 0;
+    } while (!prepared && wl_display_dispatch_queue_pending(display->display, queue) != -1);
+    if (window->xdg_surface) {
+        wl_proxy_set_queue(reinterpret_cast<struct wl_proxy *>(window->xdg_toplevel), nullptr);
+        wl_proxy_set_queue(reinterpret_cast<struct wl_proxy *>(window->xdg_surface), nullptr);
+    } else {
+        wl_proxy_set_queue(reinterpret_cast<struct wl_proxy *>(window->shell_surface), nullptr);
+    }
+    if (prepared)
+        wl_display_cancel_read(display->display);
+    wl_event_queue_destroy(queue);
 
     if (display->wm_base)
         xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
