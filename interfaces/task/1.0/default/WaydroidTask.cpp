@@ -14,10 +14,14 @@
  * limitations under the License.
  */
 
+#define LOG_TAG "WaydroidTask"
+
 #include "WaydroidTask.h"
 
 #include <thread>
 #include <unistd.h>
+
+#include <log/log.h>
 
 #include <android/api-level.h>
 #include <utils/String16.h>
@@ -91,24 +95,61 @@ Return<void> WaydroidTask::getAppName(const hidl_string& packageName, getAppName
 Return<void> WaydroidTask::setRefreshRate(uint32_t millihertz) {
     std::scoped_lock lock(mRefreshMutex);
     mRefreshRate = millihertz;
+    startRefreshThreadLocked();
+    return Void();
+}
+
+// 0 lifts the cap. The vote lives in system_server's memory, so the thread sends it again when
+// system_server restarts.
+Return<void> WaydroidTask::setRefreshRateCap(uint32_t millihertz) {
+    std::scoped_lock lock(mRefreshMutex);
+    mRefreshCap = millihertz;
+    startRefreshThreadLocked();
+    return Void();
+}
+
+void WaydroidTask::startRefreshThreadLocked() {
     mRefreshChanged.notify_one();
     if (!mRefreshThreadStarted) {
         mRefreshThreadStarted = true;
         std::thread(&WaydroidTask::applyRefreshRates, this).detach();
     }
-    return Void();
+}
+
+void WaydroidTask::PlatformDeath::binderDied(const ::android::wp<IBinder> &) {
+    std::scoped_lock lock(mTask->mRefreshMutex);
+    mTask->mPlatformDied = true;
+    mTask->mRefreshChanged.notify_one();
 }
 
 void WaydroidTask::applyRefreshRates() {
     constexpr int32_t kSettingsSystem = 1;
+    constexpr int64_t kUnknown = -1;
     sp<IPlatform> platform;
+    // getService hands back the same proxy while system_server lives; link it to mPlatformDeath once
+    sp<IBinder> linked;
     uint32_t applied = 0;
+    // Unknown at first, so the composer's first cap goes out even when it is 0
+    int64_t appliedCap = kUnknown;
     for (;;) {
         uint32_t millihertz;
+        uint32_t cap;
+        bool sendCap;
         {
             std::unique_lock lock(mRefreshMutex);
-            mRefreshChanged.wait(lock, [&] { return mRefreshRate != applied; });
+            mRefreshChanged.wait(lock, [&] {
+                return mPlatformDied || mRefreshRate != applied ||
+                        (mCapSupported && mRefreshCap != appliedCap);
+            });
+            if (mPlatformDied) {
+                mPlatformDied = false;
+                platform = nullptr;
+                linked = nullptr;
+                appliedCap = kUnknown;
+            }
             millihertz = mRefreshRate;
+            cap = mRefreshCap;
+            sendCap = mCapSupported && cap != appliedCap;
         }
         if (platform == nullptr) {
             sp<IBinder> binderPlatform = android::defaultServiceManager()->getService(android::String16("waydroidplatform"));
@@ -116,15 +157,51 @@ void WaydroidTask::applyRefreshRates() {
                 sleep(1);
                 continue;
             }
+            if (binderPlatform != linked) {
+                if (linked != nullptr)
+                    linked->unlinkToDeath(mPlatformDeath);
+                linked = nullptr;
+                if (binderPlatform->linkToDeath(mPlatformDeath) != ::android::OK) {
+                    // It died between getService and here
+                    sleep(1);
+                    continue;
+                }
+                linked = binderPlatform;
+            }
             platform = android::interface_cast<IPlatform>(binderPlatform);
         }
-        android::String16 rate(android::String8::format("%u.%03u", millihertz / 1000, millihertz % 1000));
-        // Lowering the minimum first keeps the range valid whichever way the rate moves
-        if (platform->settingsPutString(kSettingsSystem, android::String16("min_refresh_rate"), android::String16("0")).isOk() &&
-            platform->settingsPutString(kSettingsSystem, android::String16("peak_refresh_rate"), rate).isOk() &&
-            platform->settingsPutString(kSettingsSystem, android::String16("min_refresh_rate"), rate).isOk()) {
-            applied = millihertz;
-        } else {
+        bool failed = false;
+        if (millihertz != applied) {
+            android::String16 rate(android::String8::format("%u.%03u", millihertz / 1000, millihertz % 1000));
+            // Lowering the minimum first keeps the range valid whichever way the rate moves
+            if (platform->settingsPutString(kSettingsSystem, android::String16("min_refresh_rate"), android::String16("0")).isOk() &&
+                platform->settingsPutString(kSettingsSystem, android::String16("peak_refresh_rate"), rate).isOk() &&
+                platform->settingsPutString(kSettingsSystem, android::String16("min_refresh_rate"), rate).isOk()) {
+                applied = millihertz;
+            } else {
+                failed = true;
+            }
+        }
+        if (!failed && sendCap) {
+            ::android::binder::Status status = platform->setRefreshRateCap(cap / 1000.0f, mCapToken);
+            if (status.isOk()) {
+                appliedCap = cap;
+            } else if (status.exceptionCode() == ::android::binder::Status::EX_TRANSACTION_FAILED &&
+                       status.transactionError() == ::android::UNKNOWN_TRANSACTION) {
+                // A system image from before IPlatform.setRefreshRateCap
+                ALOGW("waydroidplatform has no setRefreshRateCap; Android keeps its rate while hidden");
+                std::scoped_lock lock(mRefreshMutex);
+                mCapSupported = false;
+            } else if (status.exceptionCode() != ::android::binder::Status::EX_TRANSACTION_FAILED) {
+                // A refusal, not a dead system_server: another try gets the same answer
+                ALOGE("waydroidplatform refused setRefreshRateCap: %s", status.toString8().c_str());
+                std::scoped_lock lock(mRefreshMutex);
+                mCapSupported = false;
+            } else {
+                failed = true;
+            }
+        }
+        if (failed) {
             // system_server restarted, or isn't ready yet
             platform = nullptr;
             sleep(1);

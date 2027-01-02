@@ -23,4 +23,11 @@ interface IWaydroidTask extends @1.0::IWaydroidTask {
      * rate settings. The composer calls it with the fastest monitor that shows a window.
      */
     oneway setRefreshRate(uint32_t millihertz);
+
+    /**
+     * Caps Android's refresh rate, in mHz, or lifts the cap with 0. The composer calls it with
+     * its idle rate while the compositor suspends every window. The cap outranks the rate
+     * above and an app's frame rate request.
+     */
+    oneway setRefreshRateCap(uint32_t millihertz);
 };
