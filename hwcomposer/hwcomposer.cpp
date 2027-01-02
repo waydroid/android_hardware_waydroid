@@ -219,13 +219,15 @@ static int hwc_prepare(hwc_composer_device_1_t* dev,
     return 0;
 }
 
-static long time_to_sleep_to_next_vsync(struct timespec *rt, uint64_t last_vsync_ns, unsigned vsync_period_ns)
+// Split into seconds: at 1 Hz the wait reaches 1e9 ns, which nanosleep() refuses in tv_nsec
+static struct timespec time_to_sleep_to_next_vsync(struct timespec *rt, uint64_t last_vsync_ns, unsigned vsync_period_ns)
 {
     uint64_t now = (uint64_t)rt->tv_sec * 1e9 + rt->tv_nsec;
     uint64_t frames_since_last_vsync = (now - last_vsync_ns) / vsync_period_ns + 1;
     uint64_t next_vsync = last_vsync_ns + frames_since_last_vsync * vsync_period_ns;
+    uint64_t wait = next_vsync - now;
 
-    return next_vsync - now;
+    return {(time_t)(wait / 1000000000), (long)(wait % 1000000000)};
 }
 
 static int32_t vsync_period_ns(int32_t refresh) {
@@ -243,9 +245,7 @@ static void* hwc_vsync_thread(void* data) {
     }
     bool vsync_enabled = false;
 
-    struct timespec wait_time;
-    wait_time.tv_sec = 0;
-    wait_time.tv_nsec = time_to_sleep_to_next_vsync(&rt, pdev->last_vsync_ns, vsync_period_ns(pdev->display->refresh));
+    struct timespec wait_time = time_to_sleep_to_next_vsync(&rt, pdev->last_vsync_ns, vsync_period_ns(pdev->display->refresh));
 
     while (true) {
         ATRACE_BEGIN("hwc_vsync_thread");
@@ -266,7 +266,7 @@ static void* hwc_vsync_thread(void* data) {
                   __FILE__, __LINE__, strerror(errno));
         }
 
-        wait_time.tv_nsec = time_to_sleep_to_next_vsync(&rt, pdev->last_vsync_ns, vsync_period_ns(pdev->display->refresh));
+        wait_time = time_to_sleep_to_next_vsync(&rt, pdev->last_vsync_ns, vsync_period_ns(pdev->display->refresh));
 
         if (!vsync_enabled || !pdev->procs || !pdev->procs->vsync) {
             ATRACE_END();
@@ -813,6 +813,9 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
         if (rates.empty())
             rates.push_back(60000);
         pdev->display->refresh = *std::max_element(rates.begin(), rates.end());
+        // After the fallback above, or it would start Android at the idle rate. Monitor rates this low
+        // are ignored, so this config only serves setRefreshRateCap().
+        rates.push_back(IDLE_REFRESH_MHZ);
     }
 
     struct timespec rt;

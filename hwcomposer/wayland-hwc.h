@@ -60,12 +60,22 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 
+#include <condition_variable>
 #include <functional>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 
 using ::android::sp;
 using ::vendor::waydroid::task::V1_0::IWaydroidTask;
+
+struct display;
+
+struct task_death : public ::android::hardware::hidl_death_recipient {
+    explicit task_death(struct display *display) : display(display) {}
+    void serviceDied(uint64_t cookie, const ::android::wp<::android::hidl::base::V1_0::IBase> &who) override;
+    struct display *display;
+};
 
 enum {
     INPUT_TOUCH,
@@ -302,6 +312,11 @@ struct cursor_handler {
     virtual int on_cursor_enter(display *display) = 0;
 };
 
+// Android's rate, in mHz, while the compositor suspends every window. On a Fairphone 4, 5 Hz
+// comes back to 60 Hz in under 0.9 s; 1 Hz halves the cost again but takes 3.5-4.6 s, because
+// SurfaceFlinger switches modes at the old mode's period.
+constexpr int32_t IDLE_REFRESH_MHZ = 5000;
+
 struct display {
     pthread_t wayland_thread; // constant after init
 
@@ -380,6 +395,16 @@ struct display {
     std::map<struct wl_output *, int32_t> outputRefresh;
     std::map<struct wl_surface *, std::set<struct wl_output *>> surfaceOutputs;
     int32_t followedRefresh;
+    // Each window's suspended state, for setRefreshRateCap(). Not display->windows: a new window
+    // is configured before it is inserted there, and two threads change that map. Keyed by proxy,
+    // not window: ~window() can free the window while the Wayland thread runs its handlers.
+    struct suspend_state {
+        struct xdg_toplevel *toplevel;
+        bool pending; // from the last xdg_toplevel.configure
+        bool current; // applied by the xdg_surface.configure that follows it
+    };
+    std::map<struct xdg_surface *, suspend_state> surfaceSuspended;
+    int32_t refreshCap; // -1 until the first setRefreshRateCap(), so the composer's 0 goes out
 
     std::unordered_set<uint32_t> formats;
 
@@ -396,7 +421,14 @@ struct display {
 
     bool isMaximized;
     sp<IWaydroidTask> task;
+    // The task HAL keeps the rate and the cap only in memory, so task_worker gives a restarted one
+    // both again. task1_1, taskLost and taskStop are guarded by refreshMutex.
     sp<::vendor::waydroid::task::V1_1::IWaydroidTask> task1_1;
+    bool taskLost = false;
+    bool taskStop = false;
+    std::condition_variable taskCond;
+    sp<task_death> taskDeath;
+    std::thread taskThread;
 
     const hwc_procs_t *procs;
     bool needHotplug;
