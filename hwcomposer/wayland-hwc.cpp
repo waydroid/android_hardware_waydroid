@@ -121,6 +121,13 @@ void snapshot_inactive_app_window(struct display *display, struct window *window
 }
 
 static void
+follow_refresh(struct display *display);
+
+// ~window() can free the window while the listeners below run, so they don't take it from their data
+// for the refresh state. ~window() drops the window's entries under refreshMutex first.
+static struct display *surface_listener_display;
+
+static void
 xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
                  uint32_t serial)
 {
@@ -129,6 +136,16 @@ xdg_surface_handle_configure(void *data, struct xdg_surface *surface,
     xdg_surface_ack_configure(surface, serial);
 
     window->configured = true;
+
+    struct display *display = surface_listener_display;
+    {
+        std::scoped_lock lock(display->refreshMutex);
+        auto it = display->surfaceSuspended.find(surface);
+        if (it == display->surfaceSuspended.end() || it->second.current == it->second.pending)
+            return;
+        it->second.current = it->second.pending;
+    }
+    follow_refresh(display);
 }
 
 static const struct xdg_surface_listener xdg_surface_listener = {
@@ -199,12 +216,27 @@ do_hotplug(struct display *display) {
 }
 
 static void
-xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
+xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *toplevel,
                               int32_t width, int32_t height,
-                              struct wl_array *)
+                              struct wl_array *states)
 {
     struct window *window = (struct window *)data;
     struct display *display = window->display;
+
+    // wl_array_for_each assigns a void pointer, which C++ refuses
+    const auto *state = static_cast<const uint32_t *>(states->data);
+    bool suspended =
+            std::find(state, state + states->size / sizeof(*state), XDG_TOPLEVEL_STATE_SUSPENDED) !=
+            state + states->size / sizeof(*state);
+    {
+        std::scoped_lock lock(surface_listener_display->refreshMutex);
+        for (auto &[xdg_surface, entry] : surface_listener_display->surfaceSuspended) {
+            if (entry.toplevel == toplevel) {
+                entry.pending = suspended;
+                break;
+            }
+        }
+    }
 
     if (width <= 1 || height <= 1) {
 		/* Compositor is deferring to us */
@@ -261,9 +293,23 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
     display->windows.erase(key);
 }
 
+static void
+xdg_toplevel_handle_configure_bounds(void *, struct xdg_toplevel *, int32_t, int32_t)
+{
+}
+
+static void
+xdg_toplevel_handle_wm_capabilities(void *, struct xdg_toplevel *, struct wl_array *)
+{
+}
+
+// Every slot is set: a compositor sends configure_bounds and wm_capabilities from version 4 and
+// 5, and libwayland calls a NULL slot.
 static const struct xdg_toplevel_listener xdg_toplevel_listener = {
-    xdg_toplevel_handle_configure,
-    xdg_toplevel_handle_close,
+    .configure = xdg_toplevel_handle_configure,
+    .close = xdg_toplevel_handle_close,
+    .configure_bounds = xdg_toplevel_handle_configure_bounds,
+    .wm_capabilities = xdg_toplevel_handle_wm_capabilities,
 };
 
 void
@@ -434,7 +480,136 @@ void window::minimize() {
     }
 }
 
+// Runs Android at the rate of the fastest monitor that shows a window, and at the idle rate while the
+// compositor suspends every window. The HWC and Wayland threads both call this, so the oneway
+// calls go out under refreshMutex to keep them in order.
+static void
+follow_refresh(struct display *display)
+{
+    std::scoped_lock lock(display->refreshMutex);
+    int32_t fastest = 0;
+    for (const auto &[surface, outputs] : display->surfaceOutputs)
+        for (struct wl_output *output : outputs)
+            fastest = std::max(fastest, display->outputRefresh[output]);
+    // 0 when no window is left, so the next window sends its rate again
+    if (fastest != display->followedRefresh) {
+        display->followedRefresh = fastest;
+        if (fastest && display->task1_1 && !display->task1_1->setRefreshRate(fastest).isOk())
+            ALOGE("could not send the refresh rate to the task HAL");
+    }
+
+    // No cap without a window: a launch from the background would wait for an idle-rate frame
+    bool hidden = !display->surfaceSuspended.empty() &&
+            std::all_of(display->surfaceSuspended.begin(), display->surfaceSuspended.end(),
+                        [](const auto &entry) { return entry.second.current; });
+    int32_t cap = hidden ? IDLE_REFRESH_MHZ : 0;
+    if (cap != display->refreshCap) {
+        display->refreshCap = cap;
+        if (display->task1_1 && !display->task1_1->setRefreshRateCap(cap).isOk())
+            ALOGE("could not send the refresh rate cap to the task HAL");
+    }
+}
+
+// False when the task HAL is gone, or died before the composer could watch it
+static bool
+task_connect(struct display *display, const sp<IWaydroidTask> &task)
+{
+    if (task == nullptr)
+        return false;
+    // castFrom gives null for a 1.0 service and for a dead one; only the Return tells them apart
+    auto cast = ::vendor::waydroid::task::V1_1::IWaydroidTask::castFrom(task, true);
+    if (!cast.isOk())
+        return false;
+    sp<::vendor::waydroid::task::V1_1::IWaydroidTask> task1_1 = cast;
+    if (task1_1 == nullptr)
+        return true;
+    auto linked = task1_1->linkToDeath(display->taskDeath, 0);
+    if (!linked.isOk() || !linked)
+        return false;
+    {
+        std::scoped_lock lock(display->refreshMutex);
+        display->task1_1 = task1_1;
+        display->followedRefresh = 0;
+        display->refreshCap = -1;
+    }
+    follow_refresh(display);
+    return true;
+}
+
+void
+task_death::serviceDied(uint64_t, const ::android::wp<::android::hidl::base::V1_0::IBase> &)
+{
+    ALOGW("task HAL died; the composer sends the rate and the cap again when it is back");
+    std::scoped_lock lock(display->refreshMutex);
+    display->task1_1 = nullptr;
+    display->taskLost = true;
+    display->taskCond.notify_one();
+}
+
+// Not getService(): it waits for the task HAL, and destroy_display joins this thread
+static void
+task_worker(struct display *display)
+{
+    std::unique_lock lock(display->refreshMutex);
+    while (!display->taskStop) {
+        if (!display->taskLost) {
+            display->taskCond.wait(lock);
+            continue;
+        }
+        display->taskLost = false;
+        lock.unlock();
+        bool connected = task_connect(display, IWaydroidTask::tryGetService());
+        lock.lock();
+        if (!connected) {
+            display->taskLost = true;
+            display->taskCond.wait_for(lock, std::chrono::seconds(1));
+        }
+    }
+}
+
+// These don't take the window from their data either. ~window() clears the surface's user
+// data under windowsMutex first.
+
+static void
+surface_handle_enter(void *, struct wl_surface *surface, struct wl_output *output)
+{
+    struct display *display = surface_listener_display;
+    {
+        std::scoped_lock lock(display->windowsMutex, display->refreshMutex);
+        if (!wl_surface_get_user_data(surface))
+            return;
+        display->surfaceOutputs[surface].insert(output);
+    }
+    follow_refresh(display);
+}
+
+static void
+surface_handle_leave(void *, struct wl_surface *surface, struct wl_output *output)
+{
+    struct display *display = surface_listener_display;
+    {
+        std::scoped_lock lock(display->windowsMutex, display->refreshMutex);
+        if (!wl_surface_get_user_data(surface))
+            return;
+        display->surfaceOutputs[surface].erase(output);
+    }
+    follow_refresh(display);
+}
+
+static const struct wl_surface_listener surface_listener = {
+    surface_handle_enter,
+    surface_handle_leave,
+};
+
 window::~window() {
+    {
+        std::scoped_lock lock(display->windowsMutex, display->refreshMutex);
+        wl_surface_set_user_data(surface, nullptr);
+        display->surfaceOutputs.erase(surface);
+        if (xdg_surface)
+            display->surfaceSuspended.erase(xdg_surface);
+    }
+    follow_refresh(display);
     if (xdg_toplevel)
         xdg_toplevel_destroy(xdg_toplevel);
     if (xdg_surface)
@@ -487,7 +662,7 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
 
     window->display = display;
     window->surface = wl_compositor_create_surface(display->compositor);
-    wl_surface_set_user_data(window->surface, window.get());
+    wl_surface_add_listener(window->surface, &surface_listener, window.get());
     if (display->viewporter)
         window->viewport = wp_viewporter_get_viewport(display->viewporter, window->surface);
     window->taskID = std::move(taskID);
@@ -518,6 +693,12 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
         window->xdg_toplevel = xdg_surface_get_toplevel(window->xdg_surface);
         assert(window->xdg_toplevel);
         xdg_toplevel_add_listener(window->xdg_toplevel, &xdg_toplevel_listener, window.get());
+        {
+            std::scoped_lock lock(display->refreshMutex);
+            display->surfaceSuspended[window->xdg_surface] = {window->xdg_toplevel, false, false};
+        }
+        // A new window is shown until the compositor says otherwise, so it lifts the cap now
+        follow_refresh(display);
     } else if (display->shell) {
         window->shell_surface =
             wl_shell_get_shell_surface(display->shell, window->surface);
@@ -1445,12 +1626,28 @@ static const struct zwp_linux_dmabuf_v1_listener dmabuf_listener = {
 };
 
 static void
-output_handle_mode(void *data, struct wl_output *,
-                   uint32_t, int32_t width, int32_t height,
+output_handle_mode(void *data, struct wl_output *output,
+                   uint32_t flags, int32_t width, int32_t height,
                    int32_t refresh)
 {
     struct display *d = (struct display *)data;
-    d->refresh = std::max(d->refresh, refresh);
+    if ((flags & WL_OUTPUT_MODE_CURRENT) && refresh > IDLE_REFRESH_MHZ && refresh < 1000000) {
+        bool added = false;
+        {
+            std::scoped_lock lock(d->refreshMutex);
+            d->outputRefresh[output] = refresh;
+            if (std::find(d->refreshRates.begin(), d->refreshRates.end(), refresh) == d->refreshRates.end()) {
+                d->refreshRates.push_back(refresh);
+                added = true;
+            }
+        }
+        // Before the procs are registered, hwc_open() reads the list
+        if (added && d->procs && d->procs->invalidate) {
+            d->needHotplug = true;
+            d->procs->invalidate(d->procs);
+        }
+        follow_refresh(d);
+    }
 
     // Fallback size
     // We can't do anything meaningful if there's more than one display, just pick one at random
@@ -1904,7 +2101,7 @@ registry_handle_global(void *data, struct wl_registry *registry,
                 id, &wl_subcompositor_interface, 1);
     } else if (strcmp(interface, "xdg_wm_base") == 0) {
         d->wm_base = (struct xdg_wm_base*)wl_registry_bind(registry,
-                id, &xdg_wm_base_interface, 1);
+                id, &xdg_wm_base_interface, std::min(version, 6U));
         xdg_wm_base_add_listener(d->wm_base, &xdg_wm_base_listener, d);
     } else if(strcmp(interface, "wl_shell") == 0) {
         d->shell = (struct wl_shell *)wl_registry_bind(
@@ -2103,6 +2300,9 @@ create_display(const char *gralloc)
     display->system_version = property_get_int32("ro.system.build.version.sdk", 0);
     display->gtype = get_gralloc_type(gralloc);
     display->refresh = 0;
+    display->followedRefresh = 0;
+    display->refreshCap = -1;
+    surface_listener_display = display;
     display->isMaximized = true;
     display->supports_cursor_viewport = true;
     display->supports_cursor_hw_buffer = property_get_bool("persist.waydroid.cursor_force_shm", false);
@@ -2134,12 +2334,26 @@ create_display(const char *gralloc)
     }
 
     display->task = IWaydroidTask::getService();
+    display->taskDeath = sp<task_death>::make(display);
+    // Sends cap 0: the task HAL may still hold a cap from a composer that died
+    if (display->task != nullptr && !task_connect(display, display->task))
+        display->taskLost = true; // before taskThread starts: no refreshMutex
+    display->taskThread = std::thread(task_worker, display);
     return display;
 }
 
 void
 destroy_display(struct display *display)
 {
+    {
+        std::scoped_lock lock(display->refreshMutex);
+        display->taskStop = true;
+        display->taskCond.notify_one();
+        if (display->task1_1)
+            display->task1_1->unlinkToDeath(display->taskDeath);
+    }
+    display->taskThread.join();
+
     pthread_kill(display->wayland_thread, SIGTERM);
     pthread_join(display->wayland_thread, nullptr);
 

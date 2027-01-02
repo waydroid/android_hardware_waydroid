@@ -16,9 +16,13 @@
 
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
+
+#include <binder/Binder.h>
 #include <binder/IBinder.h>
 #include <binder/IServiceManager.h>
-#include <vendor/waydroid/task/1.0/IWaydroidTask.h>
+#include <vendor/waydroid/task/1.1/IWaydroidTask.h>
 #include <hidl/MQDescriptor.h>
 #include <hidl/Status.h>
 
@@ -43,15 +47,40 @@ using ::android::IBinder;
 using ::android::app::IActivityTaskManager;
 using ::lineageos::waydroid::IPlatform;
 
-struct WaydroidTask : public IWaydroidTask {
+struct WaydroidTask : public ::vendor::waydroid::task::V1_1::IWaydroidTask {
     // Methods from ::vendor::waydroid::task::V1_0::IWaydroidTask follow.
     Return<void> setFocusedTask(uint32_t taskID) override;
     Return<void> removeTask(uint32_t taskID) override;
     Return<void> removeAllVisibleRecentTasks() override;
     Return<void> getAppName(const hidl_string& packageName, getAppName_cb _hidl_cb) override;
+    // Methods from ::vendor::waydroid::task::V1_1::IWaydroidTask follow.
+    Return<void> setRefreshRate(uint32_t millihertz) override;
+    Return<void> setRefreshRateCap(uint32_t millihertz) override;
   private:
+    struct PlatformDeath : public IBinder::DeathRecipient {
+        explicit PlatformDeath(WaydroidTask *task) : mTask(task) {}
+        void binderDied(const ::android::wp<IBinder> &) override;
+        WaydroidTask *mTask;
+    };
+
+    void applyRefreshRates();
+    void startRefreshThreadLocked();
+
     sp<IActivityTaskManager> mActivityTaskManager;
     sp<IPlatform> mPlatform;
+
+    std::mutex mRefreshMutex;
+    std::condition_variable mRefreshChanged;
+    uint32_t mRefreshRate = 0;
+    uint32_t mRefreshCap = 0;
+    // A system image without IPlatform.setRefreshRateCap: caps stop, rates go on
+    bool mCapSupported = true;
+    // system_server died: the cap vote died with it, so the thread sends it again
+    bool mPlatformDied = false;
+    bool mRefreshThreadStarted = false;
+    // waydroidplatform ties the cap vote to this binder, so the vote ends if this process dies
+    sp<IBinder> mCapToken = sp<::android::BBinder>::make();
+    sp<PlatformDeath> mPlatformDeath = sp<PlatformDeath>::make(this);
 };
 
 }  // namespace implementation
